@@ -25,7 +25,7 @@ It complements [Machine Learning](../machine_learning.rst), [User-Defined Functi
 
 **Scope labels.** Statements are valid on all openEO backends unless marked *CDSE-specific*, *Terrascope-specific*, or
 *backend-specific*. "Verified 2026-11-23" means checked against the live capabilities of `openeo.dataspace.copernicus.eu`
-(CDSE) and `openeo.vito.be` (Terrascope).
+(CDSE) and `openeo.terrascope.be` (Terrascope).
 
 **Check the backend before generating code.** Process and runtime support differs per backend:
 
