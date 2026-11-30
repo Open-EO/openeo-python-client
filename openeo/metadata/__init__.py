@@ -22,6 +22,12 @@ import pystac.extensions.item_assets
 
 from openeo.api.process import Parameter
 from openeo.internal.jupyter import render_component
+from openeo.metadata._estimates import (
+    SizeEstimate,
+    StacSizeEstimator,
+    derived_from_stac_collection_url,
+    size_estimates_enabled,
+)
 from openeo.metadata._extents import NumericalInterval, _EmptyExtent, _NonConcreteExtent
 from openeo.util import BBoxDict, Rfc3339, deep_get, normalize_crs_or_passthrough
 from openeo.utils.datetime import DateTimeInterval
@@ -415,6 +421,8 @@ class CubeMetadata:
         self._band_dimension: BandDimension | None = None
         self._temporal_dimension: TemporalDimension | None = None
         self._spatial_dimensions: SpatialDimensionsXY | None = None
+        # Optional helper to (lazily) estimate dimension sizes (number of observations, pixels, ...)
+        self._size_estimator: StacSizeEstimator | None = None
 
         if dimensions is not None:
             if band_dims := [d for d in dimensions if isinstance(d, BandDimension)]:
@@ -454,7 +462,9 @@ class CubeMetadata:
         import openeo.metadata._jupyter
 
         if self._dimensions:
-            return openeo.metadata._jupyter.repr_html_dimensions(self._dimensions)
+            return openeo.metadata._jupyter.repr_html_dimensions(
+                self._dimensions, estimates=self.estimated_dimension_sizes()
+            )
         else:
             return "<p>No cube (dimension) metadata</p>"
 
@@ -463,7 +473,46 @@ class CubeMetadata:
         cls = type(self)
         if dimensions is None:
             dimensions = self._dimensions
-        return cls(dimensions=dimensions, **kwargs)
+        new = cls(dimensions=dimensions, **kwargs)
+        new._size_estimator = self._size_estimator
+        return new
+
+    def estimated_dimension_sizes(self) -> Dict[str, SizeEstimate]:
+        """
+        Best-effort, approximate sizes of the temporal and spatial dimensions (by dimension name),
+        based on STAC (API) metadata of the collection the cube was loaded from.
+
+        Dimensions for which no estimate is possible are left out.
+        This might do (time-limited) network requests;
+        set environment variable ``OPENEO_DISABLE_SIZE_ESTIMATES=1`` to avoid that.
+        """
+        estimator = self._size_estimator
+        if estimator is None or not size_estimates_enabled():
+            return {}
+        estimates: Dict[str, SizeEstimate] = {}
+
+        bbox = None
+        if isinstance(self._spatial_dimensions, SpatialDimensionsXY):
+            x, y = self._spatial_dimensions
+            extents = [d.extent for d in (x, y)]
+            if (
+                all(normalize_crs_or_passthrough(d.crs) == 4326 for d in (x, y))
+                and all(isinstance(e, (list, tuple)) and len(e) == 2 for e in extents)
+                and all(isinstance(v, (int, float)) for e in extents for v in e)
+            ):
+                bbox = (extents[0][0], extents[1][0], extents[0][1], extents[1][1])
+                band_names = self.band_names if self.has_band_dimension() else None
+                if pixels := estimator.estimate_pixels(
+                    west=bbox[0], south=bbox[1], east=bbox[2], north=bbox[3], bands=band_names
+                ):
+                    estimates[x.name], estimates[y.name] = pixels
+
+        if self.has_temporal_dimension():
+            extent = self.temporal_dimension.extent
+            if isinstance(extent, (list, tuple)) and len(extent) == 2:
+                if observations := estimator.estimate_observations(bbox=bbox, datetime=tuple(extent)):
+                    estimates[self.temporal_dimension.name] = observations
+        return estimates
 
     def dimension_names(self) -> Union[List[str], None]:
         if self._dimensions is None:
@@ -749,6 +798,8 @@ class CollectionMetadata(CubeMetadata):
         if dimensions is None:
             dimensions = self._parse_dimensions(self._orig_metadata)
         super().__init__(dimensions=dimensions)
+        if stac_url := derived_from_stac_collection_url(self._orig_metadata):
+            self._size_estimator = StacSizeEstimator(stac_url)
 
         self._federation = _federation
 
@@ -862,7 +913,9 @@ class CollectionMetadata(CubeMetadata):
             metadata = self._orig_metadata
         if dimensions is None:
             dimensions = self._dimensions
-        return cls(metadata=metadata, dimensions=dimensions, **kwargs)
+        new = cls(metadata=metadata, dimensions=dimensions, **kwargs)
+        new._size_estimator = self._size_estimator
+        return new
 
     def get(self, *args, default=None):
         return deep_get(self._orig_metadata, *args, default=default)
@@ -954,7 +1007,12 @@ class _StacMetadataParser:
         Build cube metadata from a STAC object.
         """
         dimensions = self.dimensions_from_stac_object(stac_object=stac_object)
-        return CubeMetadata(dimensions=dimensions)
+        metadata = CubeMetadata(dimensions=dimensions)
+        if isinstance(stac_object, pystac.Collection):
+            self_href = stac_object.get_self_href()
+            if self_href and self_href.startswith(("http://", "https://")):
+                metadata._size_estimator = StacSizeEstimator(self_href)
+        return metadata
 
     def dimensions_from_stac_object(self, stac_object: pystac.STACObject) -> List[Dimension]:
         """

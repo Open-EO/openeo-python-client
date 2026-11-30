@@ -250,12 +250,12 @@ class DataCube(_ProcessGraphAbstraction):
         }
         if isinstance(collection_id, Parameter):
             fetch_metadata = False
-        metadata: Optional[CubeMetadata] = (
-            # TODO: eliminate `.collection_metadata()._dimensions` hack and directly parse metadata like load_stac?
-            CubeMetadata(dimensions=connection.collection_metadata(collection_id)._dimensions)
-            if (connection and fetch_metadata)
-            else None
-        )
+        metadata: Optional[CubeMetadata] = None
+        if connection and fetch_metadata:
+            collection_metadata = connection.collection_metadata(collection_id)
+            # TODO: eliminate `._dimensions` hack and directly parse metadata like load_stac?
+            metadata = CubeMetadata(dimensions=collection_metadata._dimensions)
+            metadata._size_estimator = collection_metadata._size_estimator
         if metadata and spatial_extent:
             metadata = metadata.filter_bbox(extent=spatial_extent)
         if metadata and temporal_extent:
