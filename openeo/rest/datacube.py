@@ -127,6 +127,13 @@ class DataCube(_ProcessGraphAbstraction):
 
         return html
 
+    def _metadata_without_size_estimator(self) -> Optional[CubeMetadata]:
+        """
+        Metadata of this cube, without the estimator for source based dimension sizes
+        (for operations that change the temporal/spatial dimensions, invalidating such estimates)
+        """
+        return self.metadata._without_size_estimator() if self.metadata else None
+
     def process(
         self,
         process_id: str,
@@ -918,7 +925,8 @@ class DataCube(_ProcessGraphAbstraction):
         """
         return self.process(
             "resample_cube_temporal",
-            dict_no_none({"data": self, "target": target, "dimension": dimension, "valid_within": valid_within})
+            dict_no_none({"data": self, "target": target, "dimension": dimension, "valid_within": valid_within}),
+            metadata=self._metadata_without_size_estimator(),
         )
 
     def _operator_binary(self, operator: str, other: Union[DataCube, int, float, Parameter], reverse=False) -> DataCube:
@@ -1486,7 +1494,7 @@ class DataCube(_ProcessGraphAbstraction):
             "dimension": self._assert_valid_dimension_name(dimension),
         }
 
-        metadata = self.metadata
+        metadata = self._metadata_without_size_estimator()
         if target_dimension is not None:
             arguments["target_dimension"] = target_dimension
             metadata = self.metadata.reduce_dimension(dimension_name=dimension) if self.metadata else None
@@ -1829,7 +1837,8 @@ class DataCube(_ProcessGraphAbstraction):
                 size=size,
                 overlap=overlap,
                 context=context,
-            )
+            ),
+            metadata=self._metadata_without_size_estimator(),
         )
 
     @openeo_process
@@ -1966,6 +1975,8 @@ class DataCube(_ProcessGraphAbstraction):
                 reducer=build_child_callback(reducer, parent_parameters=["data"]),
                 context=context,
             ),
+            # Temporal labels no longer correspond with source observations
+            metadata=self._metadata_without_size_estimator(),
         )
 
     @openeo_process
@@ -2013,6 +2024,7 @@ class DataCube(_ProcessGraphAbstraction):
                 reducer=build_child_callback(reducer, parent_parameters=["data"]),
                 context=context,
             ),
+            metadata=self._metadata_without_size_estimator(),
         )
 
     @openeo_process
@@ -2244,6 +2256,9 @@ class DataCube(_ProcessGraphAbstraction):
         # Overlapping bands without overlap resolver will give an error in the backend
         if context:
             arguments["context"] = context
+        if merged_metadata is self.metadata:
+            # The merged cube might cover other items/extent than this cube
+            merged_metadata = self._metadata_without_size_estimator()
         return self.process(process_id="merge_cubes", arguments=arguments, metadata=merged_metadata)
 
     merge = legacy_alias(merge_cubes, name="merge", since="0.4.6")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from typing import (
     Any,
     Callable,
@@ -26,7 +27,6 @@ from openeo.metadata._estimates import (
     SizeEstimate,
     StacSizeEstimator,
     derived_from_stac_collection_url,
-    size_estimates_enabled,
 )
 from openeo.metadata._extents import NumericalInterval, _EmptyExtent, _NonConcreteExtent
 from openeo.util import BBoxDict, Rfc3339, deep_get, normalize_crs_or_passthrough
@@ -62,14 +62,18 @@ class Dimension:
         self.type = type
         self.name = name
 
+    def _state(self) -> dict:
+        # Size estimates are auxiliary insights, not part of the identity of a dimension
+        return {k: v for k, v in self.__dict__.items() if k != "_estimated_size"}
+
     def __repr__(self):
         return "{c}({f})".format(
             c=self.__class__.__name__,
-            f=", ".join("{k!s}={v!r}".format(k=k, v=v) for (k, v) in self.__dict__.items()),
+            f=", ".join("{k!s}={v!r}".format(k=k, v=v) for (k, v) in self._state().items()),
         )
 
     def __eq__(self, other):
-        return self.__class__ == other.__class__ and self.__dict__ == other.__dict__
+        return self.__class__ == other.__class__ and self._state() == other._state()
 
     def rename(self, name) -> Dimension:
         """Create new dimension with new name."""
@@ -108,6 +112,7 @@ class SpatialDimension(Dimension):
         extent: Tuple[float, float] | List[float] | NumericalInterval | _NonConcreteExtent | _EmptyExtent,
         crs: str | int | dict | None = DEFAULT_CRS,
         step=None,
+        _estimated_size: SizeEstimate | None = None,
     ):
         """
         @param name:
@@ -126,9 +131,21 @@ class SpatialDimension(Dimension):
         # TODO Rename/proxy "crs" to "reference_system" to better align with STAC datacube extension terminology.
         self.crs = crs or self.DEFAULT_CRS
         self.step = step
+        # Private: approximate size (number of pixels), if known/estimated
+        self._estimated_size = _estimated_size
 
     def rename(self, name) -> Dimension:
         return SpatialDimension(name=name, axis=self.axis, extent=self.extent, crs=self.crs, step=self.step)
+
+    def _with_estimated_size(self, estimated_size: SizeEstimate | None) -> SpatialDimension:
+        return SpatialDimension(
+            name=self.name,
+            axis=self.axis,
+            extent=self.extent,
+            crs=self.crs,
+            step=self.step,
+            _estimated_size=estimated_size,
+        )
 
     def filter_extent(
         self,
@@ -205,15 +222,21 @@ class TemporalDimension(Dimension):
         name: str,
         *,
         extent: Tuple[str | None, str | None] | List[str | None] | _NonConcreteExtent | _EmptyExtent | None,
+        _estimated_size: SizeEstimate | None = None,
     ):
         super().__init__(type="temporal", name=name)
         # TODO: ideally we do some validation/normalization of the extent,
         #       but this is an existing public API (e.g. used from openeo-python-driver and openeo-geopyspark-driver)
         #       currently with little wiggle room to change behavior or increase strictness.
         self.extent = extent or (None, None)
+        # Private: approximate size (number of observations/items), if known/estimated
+        self._estimated_size = _estimated_size
 
     def rename(self, name) -> Dimension:
         return TemporalDimension(name=name, extent=self.extent)
+
+    def _with_estimated_size(self, estimated_size: SizeEstimate | None) -> TemporalDimension:
+        return TemporalDimension(name=self.name, extent=self.extent, _estimated_size=estimated_size)
 
     def rename_labels(self, target, source) -> Dimension:
         # TODO should we check if the extent has changed with the new labels?
@@ -462,57 +485,111 @@ class CubeMetadata:
         import openeo.metadata._jupyter
 
         if self._dimensions:
-            return openeo.metadata._jupyter.repr_html_dimensions(
-                self._dimensions, estimates=self.estimated_dimension_sizes()
-            )
+            return openeo.metadata._jupyter.repr_html_dimensions(self._with_estimated_sizes()._dimensions)
         else:
             return "<p>No cube (dimension) metadata</p>"
 
     def _clone_and_update(self, dimensions: Optional[List[Dimension]] = None, **kwargs) -> CubeMetadata:
-        """Create a new instance (of same class) with copied/updated fields."""
+        """
+        Create a new instance (of same class) with copied/updated fields.
+
+        Note that the size estimator is not carried over:
+        callers must opt in explicitly (e.g. using `_keep_size_estimator_from`)
+        when the operation does not invalidate its source-based estimates.
+        """
         cls = type(self)
         if dimensions is None:
             dimensions = self._dimensions
-        new = cls(dimensions=dimensions, **kwargs)
-        new._size_estimator = self._size_estimator
-        return new
+        return cls(dimensions=dimensions, **kwargs)
 
-    def estimated_dimension_sizes(self) -> Dict[str, SizeEstimate]:
+    def _keep_size_estimator_from(self, source: CubeMetadata) -> CubeMetadata:
         """
-        Best-effort, approximate sizes of the temporal and spatial dimensions (by dimension name),
-        based on STAC (API) metadata of the collection the cube was loaded from.
-
-        Dimensions for which no estimate is possible are left out.
-        This might do (time-limited) network requests;
-        set environment variable ``OPENEO_DISABLE_SIZE_ESTIMATES=1`` to avoid that.
+        Keep the size estimator of the source metadata (for operations that just subset
+        the source data, like filtering) and return this instance.
         """
-        estimator = self._size_estimator
-        if estimator is None or not size_estimates_enabled():
-            return {}
-        estimates: Dict[str, SizeEstimate] = {}
+        self._size_estimator = source._size_estimator
+        return self
 
-        bbox = None
+    def _without_size_estimator(self) -> CubeMetadata:
+        """Get copy of this metadata without size estimator (for operations that invalidate its estimates)."""
+        return self._clone_and_update() if self._size_estimator is not None else self
+
+    def _with_estimated_sizes(self) -> CubeMetadata:
+        """
+        Get (new) cube metadata where the spatial and temporal dimensions are annotated with
+        best-effort, approximate size estimates (when possible).
+
+        The sizes are derived from the (concrete) dimension steps if available,
+        or otherwise from STAC (API) metadata of the collection the cube was loaded from,
+        which might involve (time-limited) network requests.
+        """
+        if not self._dimensions:
+            return self
+
+        x = y = None
         if isinstance(self._spatial_dimensions, SpatialDimensionsXY):
             x, y = self._spatial_dimensions
-            extents = [d.extent for d in (x, y)]
-            if (
-                all(normalize_crs_or_passthrough(d.crs) == 4326 for d in (x, y))
-                and all(isinstance(e, (list, tuple)) and len(e) == 2 for e in extents)
-                and all(isinstance(v, (int, float)) for e in extents for v in e)
-            ):
-                bbox = (extents[0][0], extents[1][0], extents[0][1], extents[1][1])
-                band_names = self.band_names if self.has_band_dimension() else None
-                if pixels := estimator.estimate_pixels(
-                    west=bbox[0], south=bbox[1], east=bbox[2], north=bbox[3], bands=band_names
-                ):
-                    estimates[x.name], estimates[y.name] = pixels
+        t = self._temporal_dimension
 
-        if self.has_temporal_dimension():
-            extent = self.temporal_dimension.extent
-            if isinstance(extent, (list, tuple)) and len(extent) == 2:
-                if observations := estimator.estimate_observations(bbox=bbox, datetime=tuple(extent)):
-                    estimates[self.temporal_dimension.name] = observations
-        return estimates
+        sizes: Dict[int, SizeEstimate] = {}  # by `id` of dimension
+        if any(isinstance(d.extent, _EmptyExtent) for d in (x, y, t) if d is not None):
+            sizes = {id(d): SizeEstimate(0, "empty extent") for d in (x, y, t) if d is not None}
+        else:
+            if x and y:
+                sizes.update(self._estimate_spatial_sizes(x, y, t))
+            if t and x and y and id(t) not in sizes and isinstance(t.extent, (list, tuple)) and len(t.extent) == 2:
+                if bbox := self._concrete_bbox(x, y):
+                    estimator = self._size_estimator
+                    if estimator and (
+                        size := estimator.estimate_temporal_dimension_size(
+                            bbox=bbox, bbox_crs=x.crs, datetime=tuple(t.extent)
+                        )
+                    ):
+                        sizes[id(t)] = size
+
+        if not sizes:
+            return self
+        dimensions = [
+            d._with_estimated_size(sizes[id(d)]) if id(d) in sizes and hasattr(d, "_with_estimated_size") else d
+            for d in self._dimensions
+        ]
+        return self._clone_and_update(dimensions=dimensions)._keep_size_estimator_from(self)
+
+    @staticmethod
+    def _concrete_bbox(x: SpatialDimension, y: SpatialDimension) -> Tuple[float, float, float, float] | None:
+        """Bounding box (west, south, east, north) of the spatial dimensions, if concrete."""
+        extents = [x.extent, y.extent]
+        if all(isinstance(e, (list, tuple)) and len(e) == 2 for e in extents) and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for e in extents for v in e
+        ):
+            return extents[0][0], extents[1][0], extents[0][1], extents[1][1]
+        return None
+
+    def _estimate_spatial_sizes(
+        self, x: SpatialDimension, y: SpatialDimension, t: TemporalDimension | None
+    ) -> Dict[int, SizeEstimate]:
+        bbox = self._concrete_bbox(x, y)
+        if not bbox or normalize_crs_or_passthrough(x.crs) != normalize_crs_or_passthrough(y.crs):
+            return {}
+
+        steps = [x.step, y.step]
+        if all(isinstance(s, (int, float)) and not isinstance(s, bool) and s > 0 for s in steps):
+            # Concrete output grid (e.g. after resample_spatial).
+            # TODO: support CRSs other than lon/lat (extent is not reprojected yet on `resample_spatial`, see #955)
+            if normalize_crs_or_passthrough(x.crs) == 4326 and -180 <= bbox[0] <= 180 and -90 <= bbox[1] <= 90:
+                width = bbox[2] - bbox[0]
+                width = width + 360 if width < 0 else width
+                return {
+                    id(x): SizeEstimate(max(1, math.ceil(width / x.step)), "step"),
+                    id(y): SizeEstimate(max(1, math.ceil((bbox[3] - bbox[1]) / y.step)), "step"),
+                }
+            return {}
+
+        if self._size_estimator is None or not (isinstance(x.crs, (str, int)) and isinstance(y.crs, (str, int))):
+            return {}
+        datetime = tuple(t.extent) if t and isinstance(t.extent, (list, tuple)) and len(t.extent) == 2 else None
+        pixels = self._size_estimator.estimate_spatial_dimension_sizes(bbox=bbox, bbox_crs=x.crs, datetime=datetime)
+        return {id(x): pixels[0], id(y): pixels[1]} if pixels else {}
 
     def dimension_names(self) -> Union[List[str], None]:
         if self._dimensions is None:
@@ -597,7 +674,7 @@ class CubeMetadata:
             dimensions=[
                 d.filter_temporal(extent=extent) if isinstance(d, TemporalDimension) else d for d in self._dimensions
             ]
-        )
+        )._keep_size_estimator_from(self)
 
     def filter_bbox(self, extent: Any) -> CubeMetadata:
         if self._dimensions and isinstance(self._spatial_dimensions, SpatialDimensionsXY):
@@ -608,7 +685,7 @@ class CubeMetadata:
                 else d
                 for d in self._dimensions
             ]
-            return self._clone_and_update(dimensions=dimensions)
+            return self._clone_and_update(dimensions=dimensions)._keep_size_estimator_from(self)
 
         _log.warning("filter_bbox on cube metadata without spatial dimension. Returning unchanged metadata.")
         return self
@@ -622,7 +699,7 @@ class CubeMetadata:
         assert self.band_dimension
         return self._clone_and_update(
             dimensions=[d.filter_bands(band_names) if isinstance(d, BandDimension) else d for d in self._dimensions]
-        )
+        )._keep_size_estimator_from(self)
 
     def append_band(self, band: Union[Band, str]) -> CubeMetadata:
         """
@@ -631,7 +708,7 @@ class CubeMetadata:
         assert self.band_dimension
         return self._clone_and_update(
             dimensions=[d.append_band(band) if isinstance(d, BandDimension) else d for d in self._dimensions]
-        )
+        )._keep_size_estimator_from(self)
 
     def rename_labels(self, dimension: str, target: list, source: list = None) -> CubeMetadata:
         """
@@ -657,7 +734,7 @@ class CubeMetadata:
         self.assert_valid_dimension(source)
         return self._clone_and_update(
             dimensions=[d.rename(name=target) if d.name == source else d for d in self._dimensions]
-        )
+        )._keep_size_estimator_from(self)
 
     def reduce_dimension(self, dimension_name: str) -> CubeMetadata:
         """Create new CubeMetadata object by collapsing/reducing a dimension."""
@@ -716,7 +793,7 @@ class CubeMetadata:
         band_dimension = BandDimension(name=name, bands=bands)
         return self._clone_and_update(
             dimensions=[d for d in self._dimensions if not isinstance(d, BandDimension)] + [band_dimension]
-        )
+        )._keep_size_estimator_from(self)
 
     def drop_dimension(self, name: str = None) -> CubeMetadata:
         """Create new CubeMetadata object without dropped dimension with given name"""
@@ -914,7 +991,8 @@ class CollectionMetadata(CubeMetadata):
         if dimensions is None:
             dimensions = self._dimensions
         new = cls(metadata=metadata, dimensions=dimensions, **kwargs)
-        new._size_estimator = self._size_estimator
+        # Do not blindly (re)attach a size estimator, see `CubeMetadata._clone_and_update`
+        new._size_estimator = None
         return new
 
     def get(self, *args, default=None):
