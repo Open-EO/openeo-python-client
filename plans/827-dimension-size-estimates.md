@@ -32,7 +32,7 @@ Some target use cases that should be supported by the implementation:
         bands=["B03", "B04"]
     )
     ```
-    estimated sizes should be reasonably close shape of actual download:
+    estimated sizes should be reasonably close to shape of actual download:
     - 2 bands
     - 11 distinct timestamps
     - 702 pixels along x-dimension
@@ -50,7 +50,7 @@ Some target use cases that should be supported by the implementation:
         bands=["DEM"]
     )
     ```
-    estimated sizes should be reasonably close shape of actual download:
+    estimated sizes should be reasonably close to shape of actual download:
     - 1 band
     - 1 distinct timestamp
     - 241 pixels along x-dimension
@@ -66,7 +66,7 @@ Some target use cases that should be supported by the implementation:
         bands=["e_ensemble", "et_ensemble"]
     )
     ```
-    estimated sizes should be reasonably close shape of actual download:
+    estimated sizes should be reasonably close to shape of actual download:
     - 2 bands
     - 12 distinct timestamps
     - 538 pixels along x-dimension
@@ -82,7 +82,7 @@ Some target use cases that should be supported by the implementation:
         bands=["NO2", "NO2_WEIGHT"]
     )
     ```
-    estimated sizes should be reasonably close shape of actual download:
+    estimated sizes should be reasonably close to shape of actual download:
     - 2 bands
     - 4 distinct timestamps
     - 180 pixels along x-dimension
@@ -98,7 +98,7 @@ Some target use cases that should be supported by the implementation:
         bands=['dewpoint-temperature', 'precipitation-flux', 'solar-radiation-flux'],
     )
     ```
-    estimated sizes should be reasonably close shape of actual download:
+    estimated sizes should be reasonably close to shape of actual download:
     - 3 bands
     - 19 distinct timestamps
     - 158 pixels along x-dimension
@@ -113,7 +113,7 @@ Some target use cases that should be supported by the implementation:
         temporal_extent=["2015-06-15", "2015-09-03"],
     )
     ```
-    estimated sizes should be reasonably close shape of actual download:
+    estimated sizes should be reasonably close to shape of actual download:
     - 12 bands
     - 80 distinct timestamps
     - 1759 pixels along x-dimension
