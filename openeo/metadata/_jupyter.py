@@ -14,6 +14,7 @@ from typing import List
 from openeo.metadata import (
     BandDimension,
     Dimension,
+    EstimatedSize,
     SpatialDimension,
     TemporalDimension,
 )
@@ -30,16 +31,15 @@ def td(text: str, *, text_align: str | None = "left", escape: bool = True, eleme
 th = functools.partial(td, element="th")
 
 
-def _size_text(dimension: Dimension) -> str:
-    estimated_size = getattr(dimension, "_estimated_size", None)
-    return str(estimated_size) if estimated_size is not None else "?"
+def size_text(size: int | EstimatedSize | None) -> str:
+    """Text for dimension size: exact (int), approximate (with "~" prefix) or unknown ("?")."""
+    return "?" if size is None else str(size) if isinstance(size, EstimatedSize) else f"{size:,}"
 
 
 def repr_html_dimensions(dimensions: List[Dimension]) -> str:
     """
     Render a compact HTML table with an overview of cube dimensions
     (name, type, size, labels/extent), based on available (client-side) metadata.
-    Estimated sizes of spatial and temporal dimensions (if available) are rendered as approximate ("~").
     """
     header = ["Dimension", "Type", "Size", "Labels / Extent"]
     rows = []
@@ -49,9 +49,9 @@ def repr_html_dimensions(dimensions: List[Dimension]) -> str:
             labels = ", ".join(str(name) if name else "?" for name in dim.band_names)
             row.extend([str(len(dim.bands)), "bands: " + labels])
         elif isinstance(dim, SpatialDimension):
-            row.extend([_size_text(dim), f"extent: {repr(dim.extent)}"])
+            row.extend([size_text(dim.size), f"extent: {repr(dim.extent)}"])
         elif isinstance(dim, TemporalDimension):
-            row.extend([_size_text(dim), f"extent: {repr(dim.extent)}"])
+            row.extend([size_text(dim.size), f"extent: {repr(dim.extent)}"])
         else:
             row.extend(["?", ""])
         rows.append("<tr>" + "".join(td(c) for c in row) + "</tr>")

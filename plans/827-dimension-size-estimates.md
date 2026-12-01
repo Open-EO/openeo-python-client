@@ -112,7 +112,7 @@ Review notes from @soxofaan, @jdries and the Copilot reviewer, grouped by theme,
   Validate the response (`features` is a list; fields present) and treat anything unexpected as "no estimate".
   Check `conformsTo` for item-search when available; skip probing when the API does not advertise it.
 
-### D. API naming and where the estimate lives
+### D. API naming and where the estimate lives _(partly superseded by section H)_
 - Notes: embed estimate directly in `Dimension` subclasses instead of passing `SizeEstimate` dicts to the renderer;
   don't call it plain "pixels"/"observations" (be explicit about spatial/temporal dimension).
 - Plan:
@@ -135,7 +135,7 @@ Review notes from @soxofaan, @jdries and the Copilot reviewer, grouped by theme,
   initial implementation has settled. Remove `OPENEO_DISABLE_SIZE_ESTIMATES` (env var, `size_estimates_enabled()`,
   related tests, docstrings, changelog text) in this round, without replacing it yet.
 
-### F. Robustness and correctness of estimates (Copilot review)
+### F. Robustness and correctness of estimates (Copilot review) _(partly superseded by section H)_
 - Contain all errors at the estimation boundary: wrap `estimate_*` in a broad `try/except` (log at debug) so malformed
   remote metadata (e.g. lists where dicts are expected) can never break rendering; add tests with malformed docs.
 - Only probe the temporal count with a usable concrete bbox (or genuinely unrestricted spatial coverage); empty spatial
@@ -147,7 +147,7 @@ Review notes from @soxofaan, @jdries and the Copilot reviewer, grouped by theme,
   "subset" operations only, and is dropped by default in other transformations (`_clone_and_update` no longer copies it
   blindly). Deriving the size from aggregation intervals is a possible later improvement.
 
-### G. Implementation order for the follow-up changes
+### G. Implementation order for the follow-up changes _(partly superseded by section H)_
 1. Rework `_estimates.py` (native grid discovery, CRS-aware pixel math, `/search` probe, renamed methods, error containment; remove band matching, see B).
 2. Private constructor argument for estimates on spatial/temporal dimensions + `CubeMetadata._with_estimated_sizes()`; update `_jupyter.py` and its tests.
 3. Estimator propagation allow-list + invalidation (temporal aggregation, spatial resampling, unknown extents).
@@ -158,3 +158,45 @@ Review notes from @soxofaan, @jdries and the Copilot reviewer, grouped by theme,
 1. `Connection` opt-out attribute: out of scope for now (see E).
 2. Immutable dimensions with the estimate passed to the constructor (no setter), private API for now (see D).
 3. No `/search` endpoint (e.g. static collection) => no temporal estimate is acceptable.
+
+## Second PR review round (#989): decoupling the estimation aspect
+
+### H. Insights and revised design
+Review notes and the resulting decisions:
+
+1. **Don't couple "estimation" into the core metadata objects.**
+   - Dimension `__repr__`/`__eq__` stay untouched (no `_state()` helper, no private/auxiliary attribute handling).
+   - `SpatialDimension` and `TemporalDimension` get a normal, optional, immutable `size` constructor argument:
+     `int` (exact; e.g. from a backend or enforced by the user) or `EstimatedSize` (approximate). `size=None` is unknown.
+   - New value class `EstimatedSize` wraps an approximate value. It can wrap a **lazy callable**, evaluated at most once
+     (agreed: keeps `load_collection`/`load_stac` free of network calls, only evaluated when e.g. rendered in Jupyter).
+     Unknown/failed evaluation renders as `?`, otherwise `~1,234`. The Jupyter table renders `int` as exact and
+     `EstimatedSize` as approximate.
+2. **No `StacSizeEstimator` in `CubeMetadata`.** STAC based estimation is only an aspect of `load_collection`
+   and `load_stac`:
+   - `CollectionMetadata.derived_from_stac_url()` provides the STAC collection URL for `load_collection`;
+     `load_stac` uses its own URL.
+   - At the end of those two loaders, `with_estimated_dimension_sizes(metadata, StacSizeEstimator(url))`
+     (module `openeo.metadata._estimates`) returns new metadata with lazy `EstimatedSize`s on the spatial/temporal
+     dimensions, based on the *final* (filtered) extents. Nothing is attached to `CubeMetadata` and
+     `_clone_and_update` is back to its original form.
+   - Staleness: later processes are not re-estimated. Any operation that rebuilds a dimension (`filter_*`,
+     `resample_spatial`, ...) naturally loses the size (shown as `?`); `rename*` keeps it.
+     Operations that keep the dimension object but change its labels (`aggregate_temporal*`, `resample_cube_temporal`,
+     `apply_dimension`, `apply_neighborhood`, `merge_cubes`) explicitly drop sizes through the generic
+     `CubeMetadata._without_dimension_sizes()` (no estimator knowledge needed).
+   - Consequence of this simplification: the `step` based pixel count (after `resample_spatial`) is dropped for now.
+3. **Spatial grid model.** `_Grid` is 2D from the start (`x_resolution`, `y_resolution`, from `proj:transform`
+   entries 0 and 4) and has no "unit" flag: the CRS is the identifier (native CRS => resolution in CRS units).
+   Only a plain STAC `gsd` (meters) has no CRS; then the native CRS is looked up from the search probe,
+   and meters are converted for geographic CRSs.
+4. **Helpers/naming.** `_epsg_code` replaced by `_crs_from_proj_properties` (normalized with `normalize_crs`;
+   handles `proj:code` and `proj:epsg`); "pixel count" helper renamed to `_spatial_pixel_counts`;
+   bounding boxes are `openeo.util.BBoxDict`s (antimeridian splitting via `BBoxDict.as_geometry()`,
+   CRS handling via `normalize_crs_or_passthrough`), which replaces the home-grown bbox helpers.
+5. **Use `pystac`** (existing dependency) for parsing: `pystac.Collection.from_dict` (validates it is a collection,
+   resolves links/`root`), `pystac.Catalog.from_dict` + `get_links("search")` for the API root document, summaries.
+   `item_assets` are read from `collection.extra_fields` as plain dicts (no extension needed to be declared).
+6. Estimates are plain ints (the `source` annotations of the former `SizeEstimate` are dropped).
+
+Deferred (unchanged): `Connection`-based opt-out, band matching, collection-extent fallback for unknown extents.

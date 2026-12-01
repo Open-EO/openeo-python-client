@@ -26,6 +26,7 @@ from openeo.api.process import Parameter
 from openeo.internal.graph_building import PGNode
 from openeo.internal.process_graph_visitor import ProcessGraphVisitException
 from openeo.internal.warnings import UserDeprecationWarning
+from openeo.metadata import CubeMetadata, TemporalDimension
 from openeo.processes import ProcessBuilder
 from openeo.rest import OpenEoClientException
 from openeo.rest.connection import Connection
@@ -4615,12 +4616,8 @@ def test_aggregate_spatial_and_merge_again(con100):
     assert merged.metadata.band_names == ["B02", "B03", "B02-mean", "B03-mean"]
 
 
-def test_size_estimator_dropped_on_temporal_aggregation(con100):
-    from openeo.metadata import CubeMetadata, TemporalDimension
-    from openeo.metadata._estimates import StacSizeEstimator
-
-    metadata = CubeMetadata(dimensions=[TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"])])
-    metadata._size_estimator = StacSizeEstimator("https://stac.test/v1/collections/s2")
+def test_dimension_sizes_dropped_by_temporal_aggregation(con100):
+    metadata = CubeMetadata(dimensions=[TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=12)])
     cube = DataCube(PGNode("load_collection", id="S2"), connection=con100, metadata=metadata)
-    assert cube.filter_temporal("2024-01-01", "2024-01-05").metadata._size_estimator is not None
-    assert cube.aggregate_temporal_period("month", reducer="mean").metadata._size_estimator is None
+    assert cube.rename_dimension("t", "time").metadata.temporal_dimension.size == 12
+    assert cube.aggregate_temporal_period("month", reducer="mean").metadata.temporal_dimension.size is None
