@@ -7,16 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-
-- Richer (HTML based) representation of cube dimension metadata in Jupyter context ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
-- Add `group_geometries` helper in `openeo.extra.job_management` to group geometries (e.g. sample locations) into spatially clustered batches for job splitting, optionally per tile of a tile grid.
-- Official support for Python 3.15 (now included in unit test matrix on GitHub Actions)
-- Docs: add "Geospatial AI Playbook" to the cookbook, a guide to ML workflows with openEO (reference data, feature extraction, model deployment, validation, upscaling) ([#966](https://github.com/Open-EO/openeo-python-client/pull/966))
 - Jupyter rendering of cube metadata now shows approximate sizes (`~`) of the temporal dimension (number of observations) and spatial dimensions (number of pixels), estimated from STAC collection metadata (`item_assets`, `summaries`) and a small, time-limited (2s) STAC API query. Works for `load_stac` and for `load_collection` (through the `derived_from` link of the collection). ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
 
 ### Changed
 
 ### Removed
+
+### Fixed
+
+
+## [0.55.0] - 2026-12-01
+
+### Added
+
+- Richer (HTML based) representation of cube dimension metadata in Jupyter context ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Add `group_geometries` helper in `openeo.extra.job_management` to group geometries (e.g. sample locations) into spatially clustered batches for job splitting, optionally per tile of a tile grid.
+- Official support for Python 3.15 (now included in unit test matrix on GitHub Actions)
+- Docs: add "Geospatial AI Playbook" to the cookbook, a guide to ML workflows with openEO (reference data, feature extraction, model deployment, validation, upscaling) ([#966](https://github.com/Open-EO/openeo-python-client/pull/966))
 
 ### Fixed
 
