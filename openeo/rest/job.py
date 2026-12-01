@@ -205,7 +205,7 @@ class BatchJob:
         return JobResults(job=self)
 
     def logs(
-        self, offset: Optional[str] = None, level: Union[str, int, None] = None, audience: Optional[str] = "all"
+        self, offset: Optional[str] = None, level: Union[str, int, None] = None, audience: Optional[str] = "user"
     ) -> LogsResponse:
         """Retrieve job logs.
 
@@ -229,8 +229,9 @@ class BatchJob:
             Default is to show all log levels, in other words ``logging.DEBUG``.
             This is also the result when you explicitly pass log_level=None or log_level="".
 
-        :param audience: Audience of the logs to retrieve (``"user"``, ``"developer"`` or ``"all"``).
-            Defaults to ``"all"``. Use None to not send the parameter.
+        :param audience: Audience of the logs to retrieve (``"user"`` or ``"developer"``).
+            Defaults to ``"user"``. Use ``"developer"`` to also include developer-only log records.
+            Use None to not send the parameter and let the back-end decide.
 
         :return: A list containing the log entries for the batch job.
         """
@@ -376,7 +377,7 @@ class BatchJob:
             # TODO: render logs jupyter-aware in a notebook context?
             if show_error_logs:
                 print(f"Your batch job {self.job_id!r} failed. Error logs:")
-                print(self.logs(level=logging.ERROR, audience="all"))
+                print(self.logs(level=logging.ERROR, audience="developer"))
                 print(
                     f"Full logs can be inspected in an openEO (web) editor or with "
                     f"`connection.job({self.job_id!r}).logs()`."
