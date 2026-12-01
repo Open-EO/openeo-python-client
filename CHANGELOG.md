@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Support `cube ** p`, `cube.power(p)` and `base ** cube` outside band math mode by applying the `power` process to each value ([#537](https://github.com/Open-EO/openeo-python-client/issues/537)).
 
 ## [0.55.0] - 2026-12-01
 

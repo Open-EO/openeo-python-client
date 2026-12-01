@@ -3742,6 +3742,16 @@ def test_update_arguments_priority(con100):
         (lambda c: 2.5 * c, "multiply", {"x": 2.5, "y": {"from_parameter": "x"}}),
         (lambda c: c / 3, "divide", {"x": {"from_parameter": "x"}, "y": 3}),
         (lambda c: 3 / c, "divide", {"x": 3, "y": {"from_parameter": "x"}}),
+        (lambda c: c**2.01, "power", {"base": {"from_parameter": "x"}, "p": 2.01}),
+        (lambda c: c.power(2.01), "power", {"base": {"from_parameter": "x"}, "p": 2.01}),
+        (lambda c: 2**c, "power", {"base": 2, "p": {"from_parameter": "x"}}),
+        (lambda c: c**0, "power", {"base": {"from_parameter": "x"}, "p": 0}),
+        (lambda c: c**-2, "power", {"base": {"from_parameter": "x"}, "p": -2}),
+        (
+            lambda c: c.power(Parameter.number("exponent")),
+            "power",
+            {"base": {"from_parameter": "x"}, "p": {"from_parameter": "exponent"}},
+        ),
         (lambda c: c > 4, "gt", {"x": {"from_parameter": "x"}, "y": 4}),
         (lambda c: 4 > c, "lt", {"x": {"from_parameter": "x"}, "y": 4}),
         (lambda c: c == 4, "eq", {"x": {"from_parameter": "x"}, "y": 4}),
@@ -3924,6 +3934,46 @@ def test_apply_more_math(con100, math, apply_pg):
         },
         "result": True,
     }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_apply_power_chain_keep_context(con100, reverse):
+    cube = con100.load_collection("S2").apply(lambda x: x + 1, context={"foo": 866})
+    original_graph = cube.flat_graph()
+    powered = 2**cube if reverse else cube**2
+    result = powered * 3
+    graph = result.flat_graph()
+    assert set(graph) == {"loadcollection1", "apply1"}
+    assert graph["apply1"] == {
+        "process_id": "apply",
+        "arguments": {
+            "data": {"from_node": "loadcollection1"},
+            "process": {
+                "process_graph": {
+                    "add1": {
+                        "process_id": "add",
+                        "arguments": {"x": {"from_parameter": "x"}, "y": 1},
+                    },
+                    "power1": {
+                        "process_id": "power",
+                        "arguments": {
+                            "base": 2 if reverse else {"from_node": "add1"},
+                            "p": {"from_node": "add1"} if reverse else 2,
+                        },
+                    },
+                    "multiply1": {
+                        "process_id": "multiply",
+                        "arguments": {"x": {"from_node": "power1"}, "y": 3},
+                        "result": True,
+                    },
+                },
+            },
+            "context": {"foo": 866},
+        },
+        "result": True,
+    }
+    assert result.metadata is cube.metadata
+    assert cube.flat_graph() == original_graph
 
 
 def test_apply_append_math_keep_context(con100):
