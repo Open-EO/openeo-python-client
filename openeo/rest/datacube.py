@@ -280,7 +280,9 @@ class DataCube(_ProcessGraphAbstraction):
             arguments['bands'] = bands
 
         if metadata and stac_url:
-            metadata = with_estimated_dimension_sizes(metadata, StacSizeEstimator(stac_url))
+            metadata = with_estimated_dimension_sizes(
+                metadata, StacSizeEstimator(stac_url), spatial_extent=spatial_extent
+            )
 
         if isinstance(collection_id, str) and connection:
             queryables = lambda: _Queryables.from_openeo_collection(collection_id=collection_id, connection=connection)
@@ -530,7 +532,7 @@ class DataCube(_ProcessGraphAbstraction):
         if metadata and temporal_extent:
             metadata = metadata.filter_temporal(extent=temporal_extent)
         if metadata and url.startswith(("http://", "https://")):
-            metadata = with_estimated_dimension_sizes(metadata, StacSizeEstimator(url))
+            metadata = with_estimated_dimension_sizes(metadata, StacSizeEstimator(url), spatial_extent=spatial_extent)
 
         return cls(graph=graph, connection=connection, metadata=metadata)
 

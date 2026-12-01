@@ -16,12 +16,15 @@ is time-limited, and failures just result in "no estimate" (never an exception).
 
 from __future__ import annotations
 
+import datetime as dt
 import functools
 import logging
 import math
+import time
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import pystac
+import pystac.utils
 import requests
 
 from openeo.metadata import (
@@ -38,6 +41,8 @@ _log = logging.getLogger(__name__)
 DEFAULT_PROBE_LIMIT = 25
 DEFAULT_TIMEOUT = 2.0
 
+_MAX_PROBE_ASSET_KEYS = 20
+
 # Rough approximation of the length of 1 degree (of latitude, and of longitude at the equator).
 _METERS_PER_DEGREE = 111_320.0
 
@@ -53,16 +58,17 @@ class _Grid(NamedTuple):
     # Native CRS (normalized), with resolution expressed in units of that CRS.
     # If not known (e.g. only a STAC `gsd` is available), the resolution is in meters.
     crs: Any = None
+    # Grid origin (in native CRS, e.g. from an actual item's `proj:transform`), if known:
+    # allows counting pixels aligned to the actual pixel grid.
+    origin: Optional[Tuple[float, float]] = None
 
 
 class _ProbeResult(NamedTuple):
     """Outcome of a single (capped) item search request"""
 
     number_matched: Optional[int]
-    # Number of items in the (capped) response page
-    page_size: int
-    # Native CRS found in the returned items (for the finest asset), if any
-    crs: Any = None
+    # Items (with limited set of fields) of the (capped) response page
+    features: List[dict]
 
 
 def _contain_errors(f):
@@ -93,16 +99,49 @@ def _crs_from_proj_properties(props: dict) -> Any:
     return None
 
 
-def _grid_from_properties(props: dict) -> Optional[_Grid]:
-    """Pixel grid of an asset (definition), based on `proj:transform` or else `gsd`."""
+def _grid_from_properties(props: dict, *, crs: Any = None, with_origin: bool = False) -> Optional[_Grid]:
+    """
+    Pixel grid of an asset (definition), based on `proj:transform` or else `gsd`.
+
+    :param crs: fallback CRS (e.g. from item properties) when the asset does not specify one
+    :param with_origin: whether to include the grid origin from `proj:transform`
+        (only meaningful for actual items, not for collection level `item_assets` definitions).
+    """
     transform = props.get("proj:transform")
-    if isinstance(transform, list) and len(transform) >= 5:
+    if isinstance(transform, list) and len(transform) >= 6:
         x_res, y_res = _positive_number(abs(transform[0]) or None), _positive_number(abs(transform[4]) or None)
         if x_res and y_res:
-            return _Grid(x_res, y_res, crs=_crs_from_proj_properties(props))
+            origin = None
+            if with_origin and all(isinstance(v, (int, float)) for v in [transform[2], transform[5]]):
+                origin = (float(transform[2]), float(transform[5]))
+            return _Grid(x_res, y_res, crs=_crs_from_proj_properties(props) or crs, origin=origin)
     if gsd := _positive_number(props.get("gsd")):
         return _Grid(gsd, gsd, crs=None)
     return None
+
+
+def _finest(grids: List[Tuple[Optional[str], _Grid]]) -> Optional[Tuple[Optional[str], _Grid]]:
+    return min(grids, key=lambda g: min(g[1].x_resolution, g[1].y_resolution), default=None)
+
+
+def _parse_datetime(value: Any) -> Optional[dt.datetime]:
+    if not isinstance(value, str) or not value or value == "..":
+        return None
+    d = pystac.utils.str_to_datetime(value)
+    return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
+
+
+def _rfc3339(value: Optional[str]) -> str:
+    """Datetime (e.g. a date-only string) as RFC 3339 string for a STAC search (some APIs reject plain dates)."""
+    d = _parse_datetime(value)
+    return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if d else ".."
+
+
+def _item_datetime(feature: dict) -> Optional[dt.datetime]:
+    props = feature.get("properties")
+    if not isinstance(props, dict):
+        return None
+    return _parse_datetime(props.get("datetime")) or _parse_datetime(props.get("start_datetime"))
 
 
 def _grid_with_native_crs(grid: _Grid, crs: Any) -> _Grid:
@@ -140,6 +179,16 @@ def _spatial_pixel_counts(bbox: BBoxDict, grid: _Grid) -> Optional[Tuple[int, in
         # Preferred: stay in the native CRS of the data
         transformer = pyproj.Transformer.from_crs(bbox_crs, grid.crs, always_xy=True)
         bounds = [transformer.transform_bounds(*p) for p in parts]
+        if grid.origin:
+            # Count pixels of the actual pixel grid that intersect with the bounding box
+            (x0, y0), rx, ry = grid.origin, grid.x_resolution, grid.y_resolution
+
+            def cells(low: float, high: float, origin: float, res: float) -> int:
+                return max(1, math.ceil(round((high - origin) / res, 6)) - math.floor(round((low - origin) / res, 6)))
+
+            nx = sum(cells(b[0], b[2], x0, rx) for b in bounds)
+            ny = cells(min(b[1] for b in bounds), max(b[3] for b in bounds), y0, ry)
+            return nx, ny
         width = sum(b[2] - b[0] for b in bounds)
         height = max(b[3] for b in bounds) - min(b[1] for b in bounds)
     elif grid.crs is None and normalize_crs_or_passthrough(bbox_crs) == 4326:
@@ -150,6 +199,10 @@ def _spatial_pixel_counts(bbox: BBoxDict, grid: _Grid) -> Optional[Tuple[int, in
     else:
         return None
     return max(1, math.ceil(width / grid.x_resolution)), max(1, math.ceil(height / grid.y_resolution))
+
+
+# Cache of STAC API root URL to its (POST-preferred) item search URL (or None if not supported).
+_search_url_cache: Dict[str, Optional[str]] = {}
 
 
 class StacSizeEstimator:
@@ -177,15 +230,22 @@ class StacSizeEstimator:
 
     def _request_json(self, method: str, url: str, **kwargs) -> Optional[dict]:
         try:
-            response = requests.request(
-                method, url, timeout=self.timeout, headers={"Accept": "application/json"}, **kwargs
-            )
+            response = self._request(method, url, **kwargs)
+            retry_after = response.headers.get("Retry-After", "")
+            if response.status_code in (429, 503) and retry_after.isdigit() and int(retry_after) <= self.timeout:
+                # Some STAC APIs (e.g. CDSE) rate-limit bursts of requests: retry once if the wait is short.
+                _log.debug(f"Size estimation: retrying {url!r} after {retry_after}s ({response.status_code})")
+                time.sleep(int(retry_after))
+                response = self._request(method, url, **kwargs)
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, dict) else None
         except Exception as e:
             _log.debug(f"Size estimation: failed to get {url!r}: {e!r}")
             return None
+
+    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
+        return requests.request(method, url, timeout=self.timeout, headers={"Accept": "application/json"}, **kwargs)
 
     @property
     def collection(self) -> Optional[pystac.Collection]:
@@ -213,9 +273,20 @@ class StacSizeEstimator:
         collection = self.collection
         root_link = collection.get_root_link() if collection else None
         root_url = root_link.get_absolute_href() if root_link else None
-        root_data = self._request_json("GET", root_url) if root_url else None
-        if not root_data:
+        if not root_url:
             return None
+        # Process-wide cache: collections typically share the same root,
+        # and some APIs strictly rate-limit (bursts of) requests.
+        if root_url not in _search_url_cache:
+            root_data = self._request_json("GET", root_url)
+            if not root_data:
+                # Don't cache failures (e.g. due to rate limiting), only per estimator.
+                return None
+            _search_url_cache[root_url] = self._search_url_from_root(root_data, root_url)
+        return _search_url_cache[root_url]
+
+    @staticmethod
+    def _search_url_from_root(root_data: dict, root_url: str) -> Optional[str]:
         conforms_to = root_data.get("conformsTo")
         if conforms_to and not any("item-search" in c for c in conforms_to if isinstance(c, str)):
             return None
@@ -237,14 +308,63 @@ class StacSizeEstimator:
         if not collection:
             return None
         grids: List[Tuple[Optional[str], _Grid]] = []
-        for key, asset in (collection.extra_fields.get("item_assets") or {}).items():
+        for key, asset in self._item_assets().items():
             if isinstance(asset, dict) and (grid := _grid_from_properties(asset)):
                 grids.append((key, grid))
         if not grids:
-            gsd = collection.summaries.to_dict().get("gsd")
+            summaries = collection.summaries.to_dict()
+            gsd = summaries.get("gsd")
             if values := [v for v in map(_positive_number, gsd if isinstance(gsd, list) else [gsd]) if v]:
                 grids.append((None, _Grid(min(values), min(values), crs=None)))
-        return min(grids, key=lambda g: min(g[1].x_resolution, g[1].y_resolution), default=None)
+        return _finest(grids)
+
+    def _item_assets(self) -> dict:
+        item_assets = self.collection.extra_fields.get("item_assets") if self.collection else None
+        return item_assets if isinstance(item_assets, dict) else {}
+
+    def _probe_asset_keys(self) -> Optional[List[str]]:
+        """
+        Keys of the assets to get the (`proj`) grid info for in the search probe:
+        the finest asset according to the collection's `item_assets` if possible,
+        otherwise all (data) assets from `item_assets` (if any, otherwise ``None``).
+        """
+        finest = self._finest_grid()
+        if finest and finest[0]:
+            return [finest[0]]
+        item_assets = self._item_assets()
+        if not item_assets:
+            return None
+        data_keys = [k for k, a in item_assets.items() if isinstance(a, dict) and "data" in (a.get("roles") or [])]
+        return (data_keys or list(item_assets.keys()))[:_MAX_PROBE_ASSET_KEYS]
+
+    def _item_grid(self, probe: _ProbeResult) -> Optional[_Grid]:
+        """Finest pixel grid (with origin) of the first item (of the probe) that has `proj:transform` info."""
+        keys = self._probe_asset_keys()
+        for feature in probe.features:
+            props = feature.get("properties")
+            item_crs = _crs_from_proj_properties(props) if isinstance(props, dict) else None
+            assets = feature.get("assets")
+            assets = assets if isinstance(assets, dict) else {}
+            grids = [
+                (k, grid)
+                for k, a in assets.items()
+                if (keys is None or k in keys)
+                and isinstance(a, dict)
+                and "proj:transform" in a
+                and (grid := _grid_from_properties(a, crs=item_crs, with_origin=True))
+                and grid.crs is not None
+            ]
+            if finest := _finest(grids):
+                return finest[1]
+            # Fallback: item level `proj:transform` (applying to all assets that don't override it)
+            if (
+                isinstance(props, dict)
+                and (grid := _grid_from_properties(props, with_origin=True))
+                and grid.crs is not None
+                and grid.origin is not None
+            ):
+                return grid
+        return None
 
     def _probe(self, bounds: Optional[Bounds], datetime: Optional[Interval]) -> Optional[_ProbeResult]:
         """
@@ -261,16 +381,23 @@ class StacSizeEstimator:
         search_url = self.search_url
         if not (collection and search_url):
             return None
-        finest = self._finest_grid()
-        asset_key = finest[0] if finest else None
-        fields = ["properties.datetime", "properties.proj:code", "properties.proj:epsg"]
-        if asset_key:
-            fields += [f"assets.{asset_key}.proj:code", f"assets.{asset_key}.proj:epsg"]
+        fields = [
+            "properties.datetime",
+            "properties.start_datetime",
+            "properties.proj:code",
+            "properties.proj:epsg",
+            "properties.proj:transform",
+        ]
+        asset_keys = self._probe_asset_keys()
+        if asset_keys is None:
+            fields.append("assets")
+        else:
+            fields += [f"assets.{k}.{p}" for k in asset_keys for p in ["proj:transform", "proj:code", "proj:epsg"]]
         body: Dict[str, Any] = {"collections": [collection.id], "limit": self.limit, "fields": {"include": fields}}
         if bounds:
             body["bbox"] = list(bounds)
         if datetime:
-            body["datetime"] = "/".join(d or ".." for d in datetime)
+            body["datetime"] = "/".join(_rfc3339(d) for d in datetime)
 
         data = self._request_json("POST", search_url, json=body)
         if data is None or not isinstance(data.get("features"), list):
@@ -282,36 +409,43 @@ class StacSizeEstimator:
             matched = data["context"].get("matched")
         number_matched = matched if isinstance(matched, int) and not isinstance(matched, bool) else None
 
-        crs = None
-        for feature in features:
-            asset = (feature.get("assets") or {}).get(asset_key) if asset_key else None
-            props = feature.get("properties")
-            crs = _crs_from_proj_properties(asset if isinstance(asset, dict) else {}) or _crs_from_proj_properties(
-                props if isinstance(props, dict) else {}
-            )
-            if crs:
-                break
-        return _ProbeResult(number_matched=number_matched, page_size=len(features), crs=crs)
+        return _ProbeResult(number_matched=number_matched, features=features)
+
+    @staticmethod
+    def _probe_crs(probe: _ProbeResult) -> Any:
+        """Native CRS from the item properties (or assets) of the probe, if any."""
+        for feature in probe.features:
+            candidates = [feature.get("properties")] + list((feature.get("assets") or {}).values())
+            for props in candidates:
+                if isinstance(props, dict) and (crs := _crs_from_proj_properties(props)):
+                    return crs
+        return None
 
     @_contain_errors
     def estimate_spatial_dimension_sizes(
-        self, *, bbox: BBoxDict, datetime: Optional[Interval] = None
+        self, *, bbox: BBoxDict, datetime: Optional[Interval] = None, fallback_grid: Optional[_Grid] = None
     ) -> Optional[Tuple[int, int]]:
         """
         Estimate the number of pixels along x and y of a bounding box (``west > east`` is allowed
         for lon/lat boxes crossing the antimeridian) on the (native) pixel grid of the collection.
+
+        :param fallback_grid: grid (with CRS) to use when the STAC metadata only provides
+            a resolution in meters (`gsd`) or nothing at all (e.g. from the openEO collection's dimension `step`).
         """
-        found = self._finest_grid()
-        if not found:
-            return None
-        grid = found[1]
-        if grid.crs is None and pyproj is not None:
-            # Resolution in meters (e.g. STAC `gsd`): the native CRS (which typically depends on the item,
-            # e.g. UTM zone) is needed to relate that to the bounding box, so look it up in the items.
-            bounds = _bbox_to_wgs84(bbox)
-            probe = self._probe(bounds, datetime) if bounds else None
-            if probe and probe.crs is not None:
-                grid = _grid_with_native_crs(grid, probe.crs)
+        bounds = _bbox_to_wgs84(bbox)
+        probe = self._probe(bounds, datetime) if bounds else None
+        # Preferably use the actual pixel grid of the (first) matching item
+        grid = self._item_grid(probe) if probe and pyproj is not None else None
+        if grid is None:
+            found = self._finest_grid()
+            if fallback_grid is not None and (not found or found[1].crs is None):
+                found = (None, fallback_grid)
+            if not found:
+                return None
+            grid = found[1]
+            if grid.crs is None and pyproj is not None and probe and (crs := self._probe_crs(probe)) is not None:
+                # Resolution in meters (e.g. STAC `gsd`): relate it to the native CRS of the items (e.g. UTM zone).
+                grid = _grid_with_native_crs(grid, crs)
         return _spatial_pixel_counts(bbox, grid)
 
     @_contain_errors
@@ -324,10 +458,31 @@ class StacSizeEstimator:
         probe = self._probe(bounds, datetime) if bounds else None
         if probe is None:
             return None
-        if probe.number_matched is not None:
-            return probe.number_matched
-        # Possibly just a lower bound when there are more pages
-        return probe.page_size
+        page_size = len(probe.features)
+        # Observations are counted as distinct days (e.g. multiple tiles of the same pass are one observation),
+        # ignoring items with a datetime outside the requested interval (end exclusive, per openEO semantics).
+        start, end = (_parse_datetime(d) for d in (datetime or (None, None)))
+        item_days = [d.date() for d in map(_item_datetime, probe.features) if d]
+        if not item_days:
+            # No usable datetimes: fall back on number of items
+            return probe.number_matched if probe.number_matched is not None else page_size
+        in_interval = [
+            d.date()
+            for d in map(_item_datetime, probe.features)
+            if d and (start is None or start <= d) and (end is None or d < end)
+        ]
+        days = set(in_interval)
+        if probe.number_matched is not None and probe.number_matched > page_size > 0:
+            # Only a partial page: extrapolate with the number of items per day,
+            # ignoring the last day of the page (which might be cut off by the page boundary).
+            complete = [d for d in in_interval if d != item_days[-1]]
+            if complete:
+                items_per_day = len(complete) / len(set(complete))
+                out_of_interval = page_size - len(in_interval)
+                return round((probe.number_matched - out_of_interval) / items_per_day)
+            return round(len(days) * probe.number_matched / page_size)
+        # Possibly just a lower bound when there are more pages (without `numberMatched`)
+        return len(days)
 
 
 def _concrete_bbox(x: SpatialDimension, y: SpatialDimension) -> Optional[BBoxDict]:
@@ -342,11 +497,33 @@ def _concrete_bbox(x: SpatialDimension, y: SpatialDimension) -> Optional[BBoxDic
     return None
 
 
-def with_estimated_dimension_sizes(metadata: CubeMetadata, estimator: StacSizeEstimator) -> CubeMetadata:
+def _grid_from_steps(x: SpatialDimension, y: SpatialDimension) -> Optional[_Grid]:
+    """Grid from the `step` (resolution) of the spatial dimensions (e.g. from openEO collection metadata), if any."""
+    crs = normalize_crs_or_passthrough(x.crs)
+    x_res, y_res = _positive_number(x.step), _positive_number(y.step)
+    if x_res and y_res and crs is not None and crs == normalize_crs_or_passthrough(y.crs):
+        return _Grid(x_res, y_res, crs=crs)
+    return None
+
+
+def _bbox_from_spatial_extent(spatial_extent: Any) -> Optional[BBoxDict]:
+    """Bounding box from a `spatial_extent` argument (of `load_collection`/`load_stac`), if it is a plain bbox."""
+    if isinstance(spatial_extent, dict) and (bbox := BBoxDict.try_from_dict(spatial_extent)):
+        return bbox if "crs" in bbox else BBoxDict(**bbox, crs=4326)
+    return None
+
+
+def with_estimated_dimension_sizes(
+    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None
+) -> CubeMetadata:
     """
     Get cube metadata where the spatial and temporal dimensions (that do not have a size yet)
     are annotated with lazily evaluated size estimates, based on the given STAC size estimator
     and the current extents of the dimensions.
+
+    :param spatial_extent: (optional) spatial extent the cube was loaded with,
+        as fallback when the extents of the spatial dimensions are not concrete
+        (e.g. when they could not be filtered client-side because of a different CRS).
     """
     if not metadata._dimensions:
         return metadata
@@ -355,14 +532,16 @@ def with_estimated_dimension_sizes(metadata: CubeMetadata, estimator: StacSizeEs
         x, y = metadata._spatial_dimensions
     t = metadata._temporal_dimension
 
-    bbox = _concrete_bbox(x, y) if x and y else None
+    bbox = (_concrete_bbox(x, y) if x and y else None) or _bbox_from_spatial_extent(spatial_extent)
+    step_grid = _grid_from_steps(x, y) if x and y else None
     datetime = None
     if t and isinstance(t.extent, (list, tuple)) and len(t.extent) == 2:
         datetime = tuple(t.extent)
 
     @functools.lru_cache(maxsize=None)
     def spatial_sizes() -> Tuple[Optional[int], Optional[int]]:
-        return estimator.estimate_spatial_dimension_sizes(bbox=bbox, datetime=datetime) or (None, None)
+        sizes = estimator.estimate_spatial_dimension_sizes(bbox=bbox, datetime=datetime, fallback_grid=step_grid)
+        return sizes or (None, None)
 
     sizes: Dict[int, Any] = {id(d): 0 for d in [x, y, t] if d is not None and isinstance(d.extent, _EmptyExtent)}
     if bbox:

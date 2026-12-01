@@ -16,6 +16,111 @@ Ad-hoc experimentation: `stac_asset_proj.ipynb` (hybrid strategy: `item_assets` 
 - API shape: undecided; leaning to standalone logic (in `_StacMetadataParser` or a separate module)
   exposing the result as `estimated_size` on the dimensions (`None` when unknown).
 
+
+## Acceptance criteria
+
+
+Some target use cases that should be supported by the implementation:
+
+-   `SENTINEL2_L2A` on CDSE
+    ```
+    connection = openeo.connect(url="https://openeo.dataspace.copernicus.eu/")
+    cube = connection.load_collection(
+        "SENTINEL2_L2A",
+        spatial_extent={"west": 3, "south": 51, "east": 3.1, "north": 51.1},
+        temporal_extent=["2026-09-03", "2026-09-25"],
+        bands=["B03", "B04"]
+    )
+    ```
+    estimated sizes should be reasonably close shape of actual download:
+    - 2 bands
+    - 11 distinct timestamps
+    - 702 pixels along x-dimension
+    - 1114 pixels along y-dimension
+
+-   `_OS_SENTINEL2_L2A` on CDSE: same use case as `SENTINEL2_L2A`, but with another underlying STAC API
+
+-   `COPERNICUS_30` on CDSE
+    ```
+    connection = openeo.connect(url="https://openeo.dataspace.copernicus.eu/")
+    cube = connection.load_collection(
+        "COPERNICUS_30",
+        spatial_extent={"west": 3, "south": 51, "east": 3.1, "north": 51.1},
+        temporal_extent=["2011-03-20", "2011-03-29"],
+        bands=["DEM"]
+    )
+    ```
+    estimated sizes should be reasonably close shape of actual download:
+    - 1 band
+    - 1 distinct timestamp
+    - 241 pixels along x-dimension
+    - 361 pixels along y-dimension
+
+-   `CLMS_ETA_GLOBAL_300M_10DAILY_V1` on CDSE
+    ```
+    connection = openeo.connect(url="https://openeo.dataspace.copernicus.eu/")
+    cube = connection.load_collection(
+        "CLMS_ETA_GLOBAL_300M_10DAILY_V1",
+        spatial_extent={"west": 3.1, "south": 50.8, "east": 4.7, "north": 51.6},
+        temporal_extent=["2025-12-01", "2026-03-29"],
+        bands=["e_ensemble", "et_ensemble"]
+    )
+    ```
+    estimated sizes should be reasonably close shape of actual download:
+    - 2 bands
+    - 12 distinct timestamps
+    - 538 pixels along x-dimension
+    - 270 pixels along y-dimension
+
+-   `TERRASCOPE_S5P_L3_NO2_TM` on Terrascope
+    ```
+    connection = openeo.connect(url="https://openeo.terrascope.be/")
+    cube = connection.load_collection(
+        "TERRASCOPE_S5P_L3_NO2_TM",
+        spatial_extent={"west": 2.1, "south": 50.3, "east": 5.7, "north": 51.6},
+        temporal_extent=["2025-12-01", "2026-03-29"],
+        bands=["NO2", "NO2_WEIGHT"]
+    )
+    ```
+    estimated sizes should be reasonably close shape of actual download:
+    - 2 bands
+    - 4 distinct timestamps
+    - 180 pixels along x-dimension
+    - 65 pixels along y-dimension
+
+-   `TERRASCOPE_SIS_AGROMETEOROLOGICAL_INDICATORS` on Terrascope
+    ```
+    connection = openeo.connect(url="https://openeo.terrascope.be/")
+    cube = connection.load_collection(
+        "TERRASCOPE_SIS_AGROMETEOROLOGICAL_INDICATORS",
+        spatial_extent={"west": -8.1, "south": 49.3, "east": 7.6, "north": 53.6},
+        temporal_extent=["2025-08-15", "2025-09-03"],
+        bands=['dewpoint-temperature', 'precipitation-flux', 'solar-radiation-flux'],
+    )
+    ```
+    estimated sizes should be reasonably close shape of actual download:
+    - 3 bands
+    - 19 distinct timestamps
+    - 158 pixels along x-dimension
+    - 44 pixels along y-dimension
+
+-   `PROBAV_L3_S1_TOC_1KM` on Terrascope
+    ```
+    connection = openeo.connect(url="https://openeo.terrascope.be/")
+    cube = connection.load_collection(
+        "PROBAV_L3_S1_TOC_1KM",
+        spatial_extent={"west": -8.1, "south": 49.3, "east": 7.6, "north": 52.6},
+        temporal_extent=["2015-06-15", "2015-09-03"],
+    )
+    ```
+    estimated sizes should be reasonably close shape of actual download:
+    - 12 bands
+    - 80 distinct timestamps
+    - 1759 pixels along x-dimension
+    - 370 pixels along y-dimension
+
+
+
 ## Steps
 1. **Resolution/CRS discovery** (new standalone module, e.g. `openeo/metadata/_stac_probe.py`)
    - Resolution: `proj:transform[0]`, else `gsd`. CRS: `proj:code` or `proj:epsg`. Shape: `proj:shape`.
@@ -200,3 +305,51 @@ Review notes and the resulting decisions:
 6. Estimates are plain ints (the `source` annotations of the former `SizeEstimate` are dropped).
 
 Deferred (unchanged): `Connection`-based opt-out, band matching, collection-extent fallback for unknown extents.
+
+## Meeting the acceptance criteria
+
+### I. Findings (CDSE, Terrascope) and resulting design tweaks
+All acceptance criteria use cases are matched exactly (live check, December 2026).
+
+Investigation of the CDSE STAC metadata behind the acceptance criteria use cases:
+
+- `sentinel-2-l2a`: `item_assets` only have `gsd` and `proj:shape` (no `proj:transform`/`proj:code`).
+  Items have `proj:code` (UTM zone) and per-asset `proj:transform` (e.g. `[10, 0, 499980, 0, -10, 5700000]`).
+  Search results have no `numberMatched`. There are 2 tiles per pass and sometimes 2 passes per day.
+- `cop-dem-glo-30-dged-cog`: no grid info in `item_assets`; only `summaries` (`gsd: [30]`, `proj:code: ["EPSG:4326"]`).
+  Items have `proj:code` EPSG:4326 and `proj:transform` with non-square pixels (1.5" x 1"),
+  and the search also returns an item with a datetime outside the requested interval.
+- The openEO `SENTINEL2_L2A` collection has non-4326 spatial dimensions, so the client-side `filter_bbox`
+  simulation gives non-concrete extents (`unsupported: reprojection`).
+- The CDSE STAC API rate-limits bursts of requests (~4 requests per 2s, `429` with `Retry-After: 2`).
+
+Design tweaks (the target actuals are now matched exactly):
+
+1. **Item grid alignment.** The search probe also requests `proj:transform`/`proj:code` of the relevant assets
+   (finest `item_assets` entry if known, else the data assets, else all assets) through the `fields` extension.
+   The finest asset grid of the first item, *including its origin*, is preferred over collection level info:
+   pixels are counted as the grid cells intersecting the bbox (transformed to the native CRS),
+   `ceil((high - origin)/res) - floor((low - origin)/res)`.
+   Collection level `item_assets`/`summaries` (with `gsd` and the probe CRS) remain the fallback.
+2. **Observations are distinct days** of the probed items (`datetime`, else `start_datetime`)
+   within the requested interval (end exclusive, like openEO `temporal_extent`).
+   Without usable item datetimes: fall back on `numberMatched` or the page size.
+   With `numberMatched` larger than the page: extrapolate as
+   `(numberMatched - out-of-interval items of the page) / items per day`, with the items per day
+   observed in the page, ignoring its last day (possibly cut off by the page boundary),
+   e.g. 2 tiles per day for `PROBAV_L3_S1_TOC_1KM`.
+   Without `numberMatched` and a full page: the result is a lower bound (acceptable for an approximate `~` value).
+3. **Requested spatial extent as fallback.** `with_estimated_dimension_sizes(..., spatial_extent=...)`:
+   when the dimension extents are not concrete, the `spatial_extent` bbox (dict) of `load_collection`/`load_stac`
+   is used instead (geometries and parameters are not handled).
+4. **Item level grid.** Some catalogs (e.g. Terrascope `terrascope-s5p-l3-no2-tm-v2`) only have `proj:transform`
+   in the item properties (not per asset): used as fallback when no asset grid is found
+   (`properties.proj:transform` is included in the probe `fields`).
+5. **openEO `step` as grid fallback.** When the STAC metadata has no grid with a CRS (only `gsd` in meters, or nothing),
+   the `step` and CRS of the openEO collection's spatial dimensions (e.g. 1/112° for `PROBAV_L3_S1_TOC_1KM`)
+   are used instead (a `proj:transform` from items or `item_assets` still takes precedence).
+6. **RFC 3339 search datetimes.** Date-only bounds are sent as full timestamps (e.g. `2025-12-01T00:00:00Z`)
+   because some STAC APIs (e.g. Terrascope) reject plain dates.
+7. **Rate limiting.** The search endpoint discovery (API root document) is cached process-wide per root URL
+   (successful lookups only), and a `429`/`503` response is retried once when `Retry-After` is not longer
+   than the request timeout.
