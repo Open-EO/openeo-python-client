@@ -16,16 +16,16 @@ is time-limited, and failures just result in "no estimate" (never an exception).
 
 from __future__ import annotations
 
-import datetime as dt
+import datetime
 import functools
 import logging
 import math
-import time
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import pystac
 import pystac.utils
 import requests
+from urllib3.util import Retry
 
 from openeo.metadata import (
     CubeMetadata,
@@ -35,6 +35,7 @@ from openeo.metadata import (
 )
 from openeo.metadata._extents import _EmptyExtent
 from openeo.util import BBoxDict, normalize_crs_or_passthrough, pyproj
+from openeo.utils.http import DEFAULT_RETRY_FORCELIST, session_with_retries
 
 _log = logging.getLogger(__name__)
 
@@ -124,20 +125,20 @@ def _finest(grids: List[Tuple[Optional[str], _Grid]]) -> Optional[Tuple[Optional
     return min(grids, key=lambda g: min(g[1].x_resolution, g[1].y_resolution), default=None)
 
 
-def _parse_datetime(value: Any) -> Optional[dt.datetime]:
+def _parse_datetime(value: Any) -> Optional[datetime.datetime]:
     if not isinstance(value, str) or not value or value == "..":
         return None
     d = pystac.utils.str_to_datetime(value)
-    return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
 
 
 def _rfc3339(value: Optional[str]) -> str:
     """Datetime (e.g. a date-only string) as RFC 3339 string for a STAC search (some APIs reject plain dates)."""
     d = _parse_datetime(value)
-    return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if d else ".."
+    return d.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if d else ".."
 
 
-def _item_datetime(feature: dict) -> Optional[dt.datetime]:
+def _item_datetime(feature: dict) -> Optional[datetime.datetime]:
     props = feature.get("properties")
     if not isinstance(props, dict):
         return None
@@ -201,6 +202,16 @@ def _spatial_pixel_counts(bbox: BBoxDict, grid: _Grid) -> Optional[Tuple[int, in
     return max(1, math.ceil(width / grid.x_resolution)), max(1, math.ceil(height / grid.y_resolution))
 
 
+class _QuickRetry(Retry):
+    """Retry configuration that caps the `Retry-After` wait: size estimation should stay quick."""
+
+    MAX_RETRY_AFTER = DEFAULT_TIMEOUT
+
+    def get_retry_after(self, response) -> Optional[float]:
+        retry_after = super().get_retry_after(response)
+        return None if retry_after is None else min(retry_after, self.MAX_RETRY_AFTER)
+
+
 # Cache of STAC API root URL to its (POST-preferred) item search URL (or None if not supported).
 _search_url_cache: Dict[str, Optional[str]] = {}
 
@@ -228,24 +239,31 @@ class StacSizeEstimator:
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.collection_url!r}>"
 
+    @functools.cached_property
+    def _session(self) -> requests.Session:
+        # Some STAC APIs (e.g. CDSE) rate-limit bursts of requests: allow a single, quick retry.
+        retry = _QuickRetry(
+            total=1,
+            connect=0,
+            read=0,
+            backoff_factor=0,
+            status_forcelist=DEFAULT_RETRY_FORCELIST,
+            allowed_methods=Retry.DEFAULT_ALLOWED_METHODS.union({"POST"}),
+            raise_on_status=False,
+        )
+        return session_with_retries(retry=retry)
+
     def _request_json(self, method: str, url: str, **kwargs) -> Optional[dict]:
         try:
-            response = self._request(method, url, **kwargs)
-            retry_after = response.headers.get("Retry-After", "")
-            if response.status_code in (429, 503) and retry_after.isdigit() and int(retry_after) <= self.timeout:
-                # Some STAC APIs (e.g. CDSE) rate-limit bursts of requests: retry once if the wait is short.
-                _log.debug(f"Size estimation: retrying {url!r} after {retry_after}s ({response.status_code})")
-                time.sleep(int(retry_after))
-                response = self._request(method, url, **kwargs)
+            response = self._session.request(
+                method, url, timeout=self.timeout, headers={"Accept": "application/json"}, **kwargs
+            )
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, dict) else None
         except Exception as e:
             _log.debug(f"Size estimation: failed to get {url!r}: {e!r}")
             return None
-
-    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
-        return requests.request(method, url, timeout=self.timeout, headers={"Accept": "application/json"}, **kwargs)
 
     @property
     def collection(self) -> Optional[pystac.Collection]:

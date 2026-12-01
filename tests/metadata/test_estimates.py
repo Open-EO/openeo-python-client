@@ -1,3 +1,8 @@
+import json
+from typing import Callable, Iterator, List
+from unittest import mock
+
+import httpretty
 import pytest
 
 import openeo
@@ -429,24 +434,58 @@ class TestAcceptanceCases:
 
 
 class TestRequestRetry:
-    def test_retry_once_on_short_retry_after(self, stac, monkeypatch):
-        monkeypatch.setattr("time.sleep", lambda s: None)
-        stac.post(
-            SEARCH_URL,
-            [
-                {"status_code": 429, "headers": {"Retry-After": "1"}},
-                {"json": {"numberMatched": 12, "features": []}},
-            ],
-        )
-        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 12
+    """Retries are handled by urllib3 (not visible with `requests_mock`), so use `httpretty` here."""
 
-    @pytest.mark.parametrize("retry_after", [None, "60"])
-    def test_no_retry(self, stac, monkeypatch, retry_after):
-        monkeypatch.setattr("time.sleep", lambda s: None)
-        headers = {"Retry-After": retry_after} if retry_after else {}
-        search = stac.post(SEARCH_URL, status_code=429, headers=headers)
+    @pytest.fixture(autouse=True)
+    def time_sleep(self) -> Iterator[mock.Mock]:
+        with mock.patch("time.sleep") as mock_sleep:
+            yield mock_sleep
+
+    @pytest.fixture
+    def search_responses(self) -> Iterator[Callable[[List[tuple]], List[int]]]:
+        """Register (status, headers, body) responses of the search endpoint, returns call log."""
+
+        def setup(responses: List[tuple]) -> List[int]:
+            calls = []
+
+            def callback(request, uri, response_headers):
+                calls.append(len(calls))
+                status, headers, body = responses[min(len(calls), len(responses)) - 1]
+                return status, {**response_headers, **headers}, body
+
+            httpretty.register_uri(httpretty.POST, SEARCH_URL, body=callback)
+            return calls
+
+        with httpretty.enabled(allow_net_connect=False):
+            httpretty.register_uri(httpretty.GET, COLLECTION_URL, body=json.dumps(COLLECTION))
+            httpretty.register_uri(httpretty.GET, ROOT_URL, body=json.dumps(ROOT))
+            yield setup
+
+    OK = (200, {}, json.dumps({"numberMatched": 12, "features": []}))
+
+    @pytest.mark.parametrize(
+        ["headers", "expected_sleeps"],
+        [
+            ({}, []),
+            ({"Retry-After": "1"}, [mock.call(1)]),
+            # Long wait is capped
+            ({"Retry-After": "60"}, [mock.call(2)]),
+        ],
+    )
+    def test_retry_once(self, search_responses, time_sleep, headers, expected_sleeps):
+        search_responses([(429, headers, ""), self.OK])
+        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 12
+        assert time_sleep.call_args_list == expected_sleeps
+
+    def test_retry_only_once(self, search_responses):
+        calls = search_responses([(429, {}, ""), (429, {}, ""), self.OK])
         assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
-        assert search.call_count == 1
+        assert len(calls) == 2
+
+    def test_no_retry_on_client_error(self, search_responses):
+        calls = search_responses([(400, {}, ""), self.OK])
+        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
+        assert len(calls) == 1
 
     def test_search_url_discovery_shared(self, stac):
         stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})

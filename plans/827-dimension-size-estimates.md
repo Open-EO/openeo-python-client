@@ -351,5 +351,53 @@ Design tweaks (the target actuals are now matched exactly):
 6. **RFC 3339 search datetimes.** Date-only bounds are sent as full timestamps (e.g. `2025-12-01T00:00:00Z`)
    because some STAC APIs (e.g. Terrascope) reject plain dates.
 7. **Rate limiting.** The search endpoint discovery (API root document) is cached process-wide per root URL
-   (successful lookups only), and a `429`/`503` response is retried once when `Retry-After` is not longer
-   than the request timeout.
+   (successful lookups only), and a retryable status (`429`, `502`, `503`, `504`) is retried once,
+   using the existing `openeo.utils.http.session_with_retries` (urllib3 `Retry`), with the `Retry-After` wait
+   capped at the request timeout (no retries on connection/read errors).
+
+## Third PR review round (#989): simplification
+
+### J. Review notes and resulting decisions
+The PR is getting too large and complex: simplify some parts of the implementation (still one PR)
+and clean up some API aspects. Supersedes the corresponding parts of sections H and I.
+
+1. **Drop `proj:transform` from collection `item_assets`** (practically non-existent in the wild).
+   Resulting spatial grid chain:
+   1. the pixel grid (`proj:transform` + CRS, with origin) of the first matching item in the search probe:
+      finest asset level grid, else the item level grid (properties);
+   2. the openEO collection's dimension `step` and CRS (e.g. `PROBAV_L3_S1_TOC_1KM`);
+   3. STAC `gsd` (from `item_assets` or `summaries`), related to the native CRS from the probe,
+      or roughly converted from meters for lon/lat bounding boxes.
+
+   Verified live: all acceptance criteria use cases are still matched exactly
+   (even without any collection level grid info).
+2. **Probe requests all asset `proj` fields.** The search probe `fields` always include `assets`
+   (with at most 25 items, the extra payload is limited), so `_probe_asset_keys` and `_MAX_PROBE_ASSET_KEYS`
+   are dropped, and `_finest_grid` no longer has to track the asset key.
+3. **Simpler temporal extrapolation.** Distinct days in the requested interval of the probed items;
+   when `numberMatched` exceeds the page size: `round(distinct days * numberMatched / page size)`.
+   The "items per day, ignoring the last page day" heuristic is dropped
+   (e.g. `PROBAV_L3_S1_TOC_1KM` gives ~78 instead of 80: acceptable for an approximate `~` value).
+   No `numberMatched` (e.g. CDSE) still gives a lower bound.
+4. **Kept as is:** the process-wide search URL cache, and the antimeridian handling
+   (`west > east` lon/lat bbox: both parts are counted, e.g. 170..-170 at 1° gives 20 pixels along x;
+   the WGS84 search bbox keeps `west > east`, as allowed by the STAC API spec).
+5. **No dedicated `_with_size` helpers.** Dimension classes get a generic
+   `_clone_and_update(**kwargs)` (mirroring `CubeMetadata._clone_and_update`, a small step towards the
+   "immutable data classes" TODO), e.g. `dim._clone_and_update(size=EstimatedSize(...))`.
+   `rename` and friends can reuse it where it simplifies things.
+6. **Targeted size invalidation** instead of the crude `CubeMetadata._without_dimension_sizes()`
+   (and `DataCube._metadata_without_dimension_sizes()`), which are dropped:
+   - `aggregate_temporal`, `aggregate_temporal_period`, `resample_cube_temporal`: only the temporal size is dropped;
+   - `apply_dimension`: only the size of the processed `dimension` is dropped
+     (the callback can change the number of labels), other sizes are kept;
+   - `apply_neighborhood`: sizes are kept (the process preserves the dimension labels);
+   - `merge_cubes`: the spatial/temporal sizes are dropped (the cubes may differ in extent).
+
+   Implemented with a small `CubeMetadata` helper that clears the size of a dimension by name
+   (through the dimension's `_clone_and_update(size=None)`).
+7. **Generic links lookup.** `CollectionMetadata.derived_from_stac_url()` is replaced by
+   `CollectionMetadata.get_links(rel: Optional[str] = None) -> List[Link]`, reusing the existing
+   `openeo.rest.models.general.Link` (whose TODO asks for lookup by `rel`). The "derived_from" handling
+   (non-standard link, http(s) `href` check) moves to the `load_collection` call site.
+8. **Naming.** `_Grid` is renamed to `_SpatialGrid` (it has resolution, CRS and origin: more than a resolution).
