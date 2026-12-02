@@ -137,7 +137,8 @@ class STACAPIJobDatabase(JobDatabaseInterface):
         :param geometry_name: Name of the geometry column in the series.
         :return: pystac.Item
         """
-        series_dict = series.to_dict()
+        # Missing values (NaN/NaT/NA) are not JSON compliant: convert to None (#983)
+        series_dict = {k: None if pd.api.types.is_scalar(v) and pd.isna(v) else v for k, v in series.items()}
         item_id = series_dict.pop("item_id")
         item_dict = {}
         item_dict.setdefault("stac_version", pystac.get_stac_version())
@@ -179,6 +180,8 @@ class STACAPIJobDatabase(JobDatabaseInterface):
         """Build a DataFrame from a STAC ItemSearch result."""
         series = [self.series_from(item) for item in search_result.items()]
         df = pd.DataFrame(series).reset_index(names=["item_id"])
+        # Use item id as index: stable row label across queries (#984)
+        df.index = pd.Index(df["item_id"].values)
         return df
 
     def get_by_status(self, statuses: Iterable[str], max: Optional[int] = None) -> pd.DataFrame:
