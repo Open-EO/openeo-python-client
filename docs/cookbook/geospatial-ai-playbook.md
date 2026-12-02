@@ -704,7 +704,7 @@ Use a UDF when you need custom Python, cube metadata (such as band names or coor
 [Section 4.2](#42-deploying-via-user-defined-functions).
 
 Prefer optimized native processes for preprocessing and postprocessing. Combine custom steps into one UDF rather than
-chaining UDFs. Each UDF boundary forces intermediate data to move thereby increasing the compurational overhead.
+chaining UDFs. Each UDF boundary forces intermediate data to move thereby increasing the computational overhead.
 
 > **Tip**
 >
@@ -853,7 +853,7 @@ Before deployment, verify that the cube's band order, dimensions, and dtype matc
 3. **dtype drift**: training path used `uint16`, runtime standardizes on float32.
 
 4. **Dynamic-axis mismatch**: batch dynamic but model's spatial dimensions fixed (or vice versa). A model exported
-   with a fixed spatial size will fail when during runtime you provide a different tile size.
+   with a fixed spatial size will fail if you provide a different tile size at runtime.
 
 ### 4.2 Deploying via User-Defined Functions
 
@@ -1226,7 +1226,7 @@ Example 3: tiny CDSE smoke run before scaling.
 
 Start with a very small area (around 1x1 km), verify the output, and then scale up in small steps.
 
-When workking with a UDF; add enough logging inside the UDF. You can retrieve these logs in the openEO
+When working with a UDF; add enough logging inside the UDF. You can retrieve these logs in the openEO
 Web Editor (https://editor.openeo.org/) and quickly see what worked and what failed. Logging is
 especially valuable here because when the UDF runs remotely and you cannot attach a debugger; the logs are your only window into what the code actually did.
 
