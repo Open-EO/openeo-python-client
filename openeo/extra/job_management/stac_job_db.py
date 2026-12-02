@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import logging
+import math
 from typing import Iterable, List, Optional, Union
 
 import geopandas as gpd
@@ -137,8 +138,8 @@ class STACAPIJobDatabase(JobDatabaseInterface):
         :param geometry_name: Name of the geometry column in the series.
         :return: pystac.Item
         """
-        # Missing values (NaN/NaT/NA) are not JSON compliant: convert to None (#983)
-        series_dict = {k: None if pd.api.types.is_scalar(v) and pd.isna(v) else v for k, v in series.items()}
+        # Missing/non-finite values (NaN, inf, NaT, NA) are not JSON compliant: convert to None (#983)
+        series_dict = {k: _json_safe(v) for k, v in series.items()}
         item_id = series_dict.pop("item_id")
         item_dict = {}
         item_dict.setdefault("stac_version", pystac.get_stac_version())
@@ -316,6 +317,21 @@ _EXPECTED_STATUS_POST = [
     requests.status_codes.codes.created,
     requests.status_codes.codes.accepted,
 ]
+
+
+def _json_safe(value):
+    """Recursively replace NaN, infinity and other missing values with None."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_json_safe(v) for v in value)
+    if isinstance(value, np.ndarray):
+        return [_json_safe(v) for v in value.tolist()]
+    if isinstance(value, (float, np.floating)) and not math.isfinite(value):
+        return None
+    if pd.api.types.is_scalar(value) and pd.isna(value):
+        return None
+    return value
 
 
 def _check_response_status(response: requests.Response, expected_status_codes: List[int], raise_exc: bool = False):

@@ -461,6 +461,8 @@ class TestSTACAPIJobDatabase:
                 "item_id": ["item-0", "item-1"],
                 "datetime": ["2020-01-01", "2020-02-01"],
                 "costs": [1.5, float("nan")],
+                "duration": [float("inf"), 2.0],
+                "nested": [[1.0, float("nan")], {"a": float("-inf"), "b": "x"}],
             },
         )
 
@@ -468,6 +470,10 @@ class TestSTACAPIJobDatabase:
             items = request.json()["items"]
             assert items["item-0"]["properties"]["costs"] == 1.5
             assert items["item-1"]["properties"]["costs"] is None
+            assert items["item-0"]["properties"]["duration"] is None
+            assert items["item-1"]["properties"]["duration"] == 2.0
+            assert items["item-0"]["properties"]["nested"] == [1.0, None]
+            assert items["item-1"]["properties"]["nested"] == {"a": None, "b": "x"}
             return {"status": "success"}
 
         post_bulk_items_mock = requests_mock.post(
