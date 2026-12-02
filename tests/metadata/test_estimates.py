@@ -1,9 +1,7 @@
 import datetime
-import json
-from typing import Callable, Iterator, List
+import time
 from unittest import mock
 
-import httpretty
 import pytest
 
 import openeo
@@ -18,6 +16,13 @@ from openeo.metadata import (
 )
 from openeo.metadata._estimates import StacSizeEstimator, with_estimated_dimension_sizes
 from openeo.util import BBoxDict
+
+
+@pytest.fixture(autouse=True)
+def _clear_stac_size_estimation_cache():
+    """Avoid leaking (process-wide) STAC request cache between tests."""
+    StacSizeEstimator._get_cache.clear()
+
 
 ROOT_URL = "https://stac.test/v1"
 COLLECTION_URL = f"{ROOT_URL}/collections/s2"
@@ -271,6 +276,39 @@ class TestStacSizeEstimator:
         stac.post(SEARCH_URL, status_code=500)
         assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
 
+    def test_search_only_post(self, stac):
+        stac.get(ROOT_URL, json={**ROOT, "links": [{"rel": "search", "href": SEARCH_URL}, ROOT["links"][0]]})
+        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
+        assert [r.method for r in stac.request_history] == ["GET", "GET"]
+
+    def test_search_url_discovery_shared(self, stac):
+        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})
+        for _ in range(2):
+            assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 12
+        assert [r.url for r in stac.request_history].count(ROOT_URL) == 1
+
+    def test_collection_shared(self, stac):
+        for _ in range(2):
+            assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 1
+        assert [r.url for r in stac.request_history].count(COLLECTION_URL) == 1
+
+    def test_get_failure_shared(self, stac):
+        stac.get(COLLECTION_URL, status_code=503)
+        for _ in range(2):
+            assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
+        assert [r.url for r in stac.request_history] == [COLLECTION_URL]
+
+    def test_time_budget(self, stac):
+        def slow_collection(request, context):
+            time.sleep(0.2)
+            return COLLECTION
+
+        stac.get(COLLECTION_URL, json=slow_collection)
+        estimator = StacSizeEstimator(COLLECTION_URL, time_budget=0.1)
+        assert estimator.estimate_temporal_dimension_size(bbox=bbox()) is None
+        # No requests after exhausting the time budget
+        assert [r.url for r in stac.request_history] == [COLLECTION_URL]
+
 
 def test_collection_metadata_get_links():
     metadata = CollectionMetadata(
@@ -315,6 +353,11 @@ class TestWithEstimatedDimensionSizes:
         assert isinstance(x.size, _EstimatedSize) and isinstance(y.size, _EstimatedSize)
         assert 650 < x.size.value < 750
         assert str(metadata.temporal_dimension.size) == "≈12"
+
+    def test_setup_failure(self, stac):
+        metadata = _metadata()
+        with mock.patch("openeo.metadata._estimates._concrete_bbox", side_effect=RuntimeError("nope")):
+            assert with_estimated_dimension_sizes(metadata, StacSizeEstimator(COLLECTION_URL)) is metadata
 
     @pytest.mark.parametrize(
         ["item_assets", "asset_transforms", "expected"],
@@ -536,64 +579,3 @@ class TestAcceptanceCases:
         x, y = cube.metadata.spatial_dimensions
         assert (x.size.value, y.size.value, cube.metadata.temporal_dimension.size.value) == (180, 65, 4)
         assert search.last_request.json()["datetime"] == "2025-12-01T00:00:00Z/2026-03-29T00:00:00Z"
-
-
-class TestRequestRetry:
-    """Retries are handled by urllib3 (not visible with `requests_mock`), so use `httpretty` here."""
-
-    @pytest.fixture(autouse=True)
-    def time_sleep(self) -> Iterator[mock.Mock]:
-        with mock.patch("time.sleep") as mock_sleep:
-            yield mock_sleep
-
-    @pytest.fixture
-    def search_responses(self) -> Iterator[Callable[[List[tuple]], List[int]]]:
-        """Register (status, headers, body) responses of the search endpoint, returns call log."""
-
-        def setup(responses: List[tuple]) -> List[int]:
-            calls = []
-
-            def callback(request, uri, response_headers):
-                calls.append(len(calls))
-                status, headers, body = responses[min(len(calls), len(responses)) - 1]
-                return status, {**response_headers, **headers}, body
-
-            httpretty.register_uri(httpretty.POST, SEARCH_URL, body=callback)
-            return calls
-
-        with httpretty.enabled(allow_net_connect=False):
-            httpretty.register_uri(httpretty.GET, COLLECTION_URL, body=json.dumps(COLLECTION))
-            httpretty.register_uri(httpretty.GET, ROOT_URL, body=json.dumps(ROOT))
-            yield setup
-
-    OK = (200, {}, json.dumps({"numberMatched": 12, "features": []}))
-
-    @pytest.mark.parametrize(
-        ["headers", "expected_sleeps"],
-        [
-            ({}, []),
-            ({"Retry-After": "1"}, [mock.call(1)]),
-            # Long wait is capped
-            ({"Retry-After": "60"}, [mock.call(2)]),
-        ],
-    )
-    def test_retry_once(self, search_responses, time_sleep, headers, expected_sleeps):
-        search_responses([(429, headers, ""), self.OK])
-        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 12
-        assert time_sleep.call_args_list == expected_sleeps
-
-    def test_retry_only_once(self, search_responses):
-        calls = search_responses([(429, {}, ""), (429, {}, ""), self.OK])
-        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
-        assert len(calls) == 2
-
-    def test_no_retry_on_client_error(self, search_responses):
-        calls = search_responses([(400, {}, ""), self.OK])
-        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
-        assert len(calls) == 1
-
-    def test_search_url_discovery_shared(self, stac):
-        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})
-        for _ in range(2):
-            assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 12
-        assert [r.url for r in stac.request_history].count(ROOT_URL) == 1

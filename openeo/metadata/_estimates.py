@@ -20,12 +20,12 @@ import datetime
 import functools
 import logging
 import math
+import time
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import pystac
 import pystac.utils
 import requests
-from urllib3.util import Retry
 
 from openeo.metadata import (
     CubeMetadata,
@@ -35,7 +35,6 @@ from openeo.metadata import (
 )
 from openeo.metadata._extents import _EmptyExtent
 from openeo.util import BBoxDict, normalize_crs_or_passthrough, pyproj
-from openeo.utils.http import DEFAULT_RETRY_FORCELIST, session_with_retries
 
 _log = logging.getLogger(__name__)
 
@@ -47,9 +46,16 @@ _log = logging.getLogger(__name__)
 #   - Pixel count based on the target grid after `resample_spatial` (dimension `step`), re-estimation after other processes.
 #   - Follow up on standardization of the "derived_from" link relation: https://github.com/Open-EO/openeo-api/issues/604
 #   - Check `conformsTo` of the STAC API for the fields extension before probing.
+#   - Opt-out (e.g. through a `Connection` setting) of the extra network requests.
+#   - Maintain/re-estimate sizes after `filter_bbox`/`filter_temporal` (and other processes) on a loaded cube:
+#     sizes are currently just dropped when such a process rebuilds the dimension.
+#   - User documentation of the (approximate) dimension sizes in the cube metadata (Jupyter) rendering.
 
 DEFAULT_PROBE_LIMIT = 25
 DEFAULT_TIMEOUT = 2.0
+# Overall time budget (in seconds) of all requests (by the same estimator):
+# don't stall the (Jupyter) rendering of metadata on slow or flaky STAC APIs.
+DEFAULT_TIME_BUDGET = 5.0
 
 # Length of 1 degree (of latitude, and of longitude at the equator),
 # as commonly used to express the resolution of lon/lat grids as STAC `gsd` (meters).
@@ -219,22 +225,13 @@ def _spatial_pixel_counts(bbox: BBoxDict, grid: _SpatialGrid) -> Optional[Tuple[
     )
 
 
-class _QuickRetry(Retry):
-    """Retry configuration that caps the `Retry-After` wait: size estimation should stay quick."""
-
-    MAX_RETRY_AFTER = DEFAULT_TIMEOUT
-
-    def get_retry_after(self, response) -> Optional[float]:
-        retry_after = super().get_retry_after(response)
-        return None if retry_after is None else min(retry_after, self.MAX_RETRY_AFTER)
-
-
-# Cache of STAC API root URL to its (POST-preferred) item search URL (or None if not supported).
-_search_url_cache: Dict[str, Optional[str]] = {}
-
-
 class StacSizeEstimator:
     """Estimate dimension sizes from a STAC collection (and its API, if available)."""
+
+    # Process-wide cache of GET requests (URL to JSON document, e.g. collection or API root, or None on failure):
+    # collections typically share the same STAC API root, and some APIs strictly rate-limit (bursts of) requests.
+    # Failures are cached too, to avoid losing time on a STAC API that is down or degraded.
+    _get_cache: Dict[str, Optional[dict]] = {}
 
     def __init__(
         self,
@@ -242,83 +239,71 @@ class StacSizeEstimator:
         *,
         limit: int = DEFAULT_PROBE_LIMIT,
         timeout: float = DEFAULT_TIMEOUT,
+        time_budget: float = DEFAULT_TIME_BUDGET,
+        session: Optional[requests.Session] = None,
     ):
+        """
+        :param session: (optional) requests session to use.
+            Note that retries are not desirable, given the limited time budget.
+        """
         self.collection_url = collection_url
         self.limit = limit
         self.timeout = timeout
-        # Caches (also for failures, to avoid repeating slow/failing requests)
-        self._collection: Optional[pystac.Collection] = None
-        self._collection_fetched = False
-        self._search_url: Optional[str] = None
-        self._search_url_fetched = False
+        self.time_budget = time_budget
+        self._session = session or requests.Session()
+        # Deadline (`time.monotonic` based) of the time budget, which starts at the first request.
+        self._deadline: Optional[float] = None
+        # Per estimator cache of probe results (also for failures, to avoid repeating slow/failing requests)
         self._probe_cache: Dict[Tuple, Optional[_ProbeResult]] = {}
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.collection_url!r}>"
 
-    @functools.cached_property
-    def _session(self) -> requests.Session:
-        # Some STAC APIs (e.g. CDSE) rate-limit bursts of requests: allow a single, quick retry.
-        retry = _QuickRetry(
-            total=1,
-            connect=0,
-            read=0,
-            backoff_factor=0,
-            status_forcelist=DEFAULT_RETRY_FORCELIST,
-            allowed_methods=Retry.DEFAULT_ALLOWED_METHODS.union({"POST"}),
-            raise_on_status=False,
-        )
-        return session_with_retries(retry=retry)
-
     def _request_json(self, method: str, url: str, **kwargs) -> Optional[dict]:
+        if method == "GET" and url in self._get_cache:
+            return self._get_cache[url]
+        if self._deadline is None:
+            self._deadline = time.monotonic() + self.time_budget
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            _log.debug(f"Size estimation: time budget exhausted, skipping request to {url!r}")
+            return None
         try:
             response = self._session.request(
-                method, url, timeout=self.timeout, headers={"Accept": "application/json"}, **kwargs
+                method, url, timeout=min(self.timeout, remaining), headers={"Accept": "application/json"}, **kwargs
             )
             response.raise_for_status()
             data = response.json()
-            return data if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected JSON object, but got {type(data).__name__}")
         except Exception as e:
             _log.debug(f"Size estimation: failed to get {url!r}: {e!r}")
-            return None
+            data = None
+        if method == "GET":
+            self._get_cache[url] = data
+        return data
 
-    @property
-    def collection(self) -> Optional[pystac.Collection]:
-        if not self._collection_fetched:
-            self._collection_fetched = True
-            if data := self._request_json("GET", self.collection_url):
-                try:
-                    self._collection = pystac.Collection.from_dict(data, href=self.collection_url)
-                except Exception as e:
-                    _log.debug(f"Size estimation: {self.collection_url!r} is not a valid STAC collection: {e!r}")
-        return self._collection
-
-    @property
-    def search_url(self) -> Optional[str]:
-        """URL of the STAC API item search endpoint (to POST to), if advertised by the API root document."""
-        if not self._search_url_fetched:
-            self._search_url_fetched = True
+    def get_collection(self) -> Optional[pystac.Collection]:
+        if data := self._request_json("GET", self.collection_url):
             try:
-                self._search_url = self._discover_search_url()
+                return pystac.Collection.from_dict(data, href=self.collection_url)
             except Exception as e:
-                _log.debug(f"Size estimation: failed to discover search endpoint: {e!r}")
-        return self._search_url
+                _log.debug(f"Size estimation: {self.collection_url!r} is not a valid STAC collection: {e!r}")
+        return None
 
-    def _discover_search_url(self) -> Optional[str]:
-        collection = self.collection
+    def get_search_url(self) -> Optional[str]:
+        """URL of the STAC API item search endpoint supporting POST, if advertised by the API root document."""
+        collection = self.get_collection()
         root_link = collection.get_root_link() if collection else None
         root_url = root_link.get_absolute_href() if root_link else None
-        if not root_url:
+        root_data = self._request_json("GET", root_url) if root_url else None
+        if not root_data:
             return None
-        # Process-wide cache: collections typically share the same root,
-        # and some APIs strictly rate-limit (bursts of) requests.
-        if root_url not in _search_url_cache:
-            root_data = self._request_json("GET", root_url)
-            if not root_data:
-                # Don't cache failures (e.g. due to rate limiting), only per estimator.
-                return None
-            _search_url_cache[root_url] = self._search_url_from_root(root_data, root_url)
-        return _search_url_cache[root_url]
+        try:
+            return self._search_url_from_root(root_data, root_url)
+        except Exception as e:
+            _log.debug(f"Size estimation: failed to discover search endpoint: {e!r}")
+            return None
 
     @staticmethod
     def _search_url_from_root(root_data: dict, root_url: str) -> Optional[str]:
@@ -326,14 +311,16 @@ class StacSizeEstimator:
         if conforms_to and not any("item-search" in c for c in conforms_to if isinstance(c, str)):
             return None
         root = pystac.Catalog.from_dict(root_data, href=root_url)
-        search_links = root.get_links("search")
-        # Prefer POST: more robust handling of `fields` and other (complex) parameters
-        post_links = [link for link in search_links if str(link.extra_fields.get("method", "GET")).upper() == "POST"]
-        return next((link.get_absolute_href() for link in post_links + search_links), None)
+        # Only POST is supported (more robust handling of `fields` and other (complex) parameters).
+        # Per STAC API spec, a search link without explicit `method` is GET only.
+        post_links = [
+            link for link in root.get_links("search") if str(link.extra_fields.get("method", "GET")).upper() == "POST"
+        ]
+        return next((link.get_absolute_href() for link in post_links), None)
 
     def _collection_gsd(self) -> Optional[float]:
         """Finest STAC `gsd` (nominal ground sample distance in meters) from the collection's `item_assets` or summaries."""
-        collection = self.collection
+        collection = self.get_collection()
         if not collection:
             return None
         item_assets = collection.extra_fields.get("item_assets")
@@ -373,8 +360,8 @@ class StacSizeEstimator:
         return self._probe_cache[key]
 
     def _do_probe(self, *, bounds: Optional[Bounds], datetime: Optional[Interval]) -> Optional[_ProbeResult]:
-        collection = self.collection
-        search_url = self.search_url
+        collection = self.get_collection()
+        search_url = self.get_search_url()
         if not (collection and search_url):
             return None
         fields = [
@@ -514,6 +501,17 @@ def with_estimated_dimension_sizes(
         as fallback when the extents of the spatial dimensions are not concrete
         (e.g. when they could not be filtered client-side because of a different CRS).
     """
+    try:
+        return _with_estimated_dimension_sizes(metadata, estimator, spatial_extent=spatial_extent)
+    except Exception as e:
+        # Best-effort: never break `load_collection`/`load_stac` itself
+        _log.debug(f"Size estimation: failed to set up size estimates: {e!r}", exc_info=True)
+        return metadata
+
+
+def _with_estimated_dimension_sizes(
+    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None
+) -> CubeMetadata:
     if not metadata._dimensions:
         return metadata
     x = y = None

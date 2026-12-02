@@ -36,11 +36,3 @@ def tmp_openeo_config_home(tmp_path):
 @pytest.fixture
 def test_data() -> TestDataLoader:
     return TestDataLoader(root=Path(__file__).parent / "data")
-
-
-@pytest.fixture(autouse=True)
-def _clear_stac_search_url_cache():
-    """Avoid leaking (process-wide) STAC API search endpoint discovery between tests."""
-    import openeo.metadata._estimates
-
-    openeo.metadata._estimates._search_url_cache.clear()

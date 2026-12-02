@@ -214,6 +214,7 @@ and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
   dimensions, based on their final (filtered) extents, falling back on the `spatial_extent` bbox argument
   when the dimension extents are not concrete (e.g. non-4326 dimensions).
   Nothing estimator related is attached to `CubeMetadata`.
+  Setting up the estimates is guarded: a failure leaves the metadata unchanged (never breaks the load itself).
 - STAC URL: `load_stac` uses its own URL; `load_collection` uses the (non-standard, but commonly provided)
   `derived_from` link of the openEO collection (http(s) `href` only). No link: no estimates.
   Standardization of this link relation is proposed in [Open-EO/openeo-api#604](https://github.com/Open-EO/openeo-api/issues/604).
@@ -223,14 +224,24 @@ and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
   - `aggregate_temporal`, `aggregate_temporal_period`, `resample_cube_temporal`: temporal size;
   - `apply_dimension`: size of the processed dimension;
   - `merge_cubes`: spatial and temporal sizes;
-  - `apply_neighborhood`: no metadata tracking at all (unchanged).
+  - `apply_neighborhood`: keeps the metadata (including sizes) as is (unchanged behavior).
+
+  Known gaps (stale sizes): `filter_labels` (temporal/spatial), `aggregate_spatial_window` (spatial),
+  `filter_spatial` (spatial, over-estimate), `apply_dimension` with an existing `target_dimension`
+  (pre-existing metadata handling issue), and a `filter_bbox` after loading keeps the temporal estimate
+  of the original (load) bbox.
 
 ### Estimator (`openeo/metadata/_estimates.py`, `StacSizeEstimator`)
 - Parsing with `pystac` (collection, API root `search` link, summaries); `item_assets` as plain dicts.
-- HTTP: `requests` with a 2 s timeout, through `openeo.utils.http.session_with_retries`:
-  one retry on `429`/`502`/`503`/`504` (incl. `POST`), `Retry-After` capped at the timeout,
-  no connection/read retries. All errors are contained (debug log, no estimate).
-- Search endpoint discovery (API root, `rel=search`, prefer `POST`) is cached process-wide per root URL.
+- HTTP: `requests` with a 2 s timeout, no retries (a `Retry-After` wait does not fit in the time budget,
+  and retrying faster than instructed would likely fail again). All errors are contained (debug log, no estimate).
+- Overall time budget of 5 s for all requests of an estimator (starting at its first request,
+  each request timeout is capped at the remaining budget): no further requests (so no estimate) after that.
+- Process-wide cache (class attribute of `StacSizeEstimator`, in `_request_json`) of GET requests
+  (collection and API root documents), including failures (as `None`, to avoid losing time on a STAC API
+  that is down or degraded). Search probes are only cached per estimator.
+- Search endpoint discovery: API root, `rel=search` link with `"method": "POST"` only
+  (per STAC API spec, a link without `method` is GET; GET-only APIs get no probe).
 - **Search probe**: a single `POST /search` with `collections`, `bbox` (WGS84, `west > east` allowed),
   RFC 3339 `datetime` (some APIs reject plain dates), `limit=25` and the `fields` extension
   (item `datetime`, `start_datetime`, `proj:code`/`proj:epsg`/`proj:transform`, and all `assets`).
@@ -293,12 +304,23 @@ and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
   PROBAV only has `gsd` (1000), its openEO `step` is 1/112°.
 - openEO `SENTINEL2_L2A` (CDSE) has non-4326 spatial dimensions: client-side `filter_bbox` gives non-concrete extents.
 
+## Next steps
+- Important: maintain (or re-estimate) sizes through `filter_bbox`/`filter_temporal` on a loaded cube
+  (currently the sizes are dropped, or stale, see "Known gaps" above).
+- TODO: `Connection`-based opt-out for the extra network calls.
+- TODO: user documentation of the approximate dimension sizes (`≈`, tooltip) in the metadata rendering.
+- Lower priority: the other "Known gaps"; `load_stac` dimension `step` (ignored by `metadata_from_stac`);
+  collection level CRS (`summaries`/`cube:dimensions`) as `gsd` fallback without probe;
+  more informative feedback on failed estimates than debug logging.
+
 ## Decided against / deferred
 - Rejected: an env var opt-out (no env var feature toggles in this project); the STAC `items` link as probe
   (no guaranteed query parameter support); parsing asset keys for band matching; `pystac_client`;
   a setter or estimator object on dimensions/`CubeMetadata`; `source`/exact/lower-bound annotations.
 - Follow-up: standardization of the `derived_from` link relation
   ([Open-EO/openeo-api#604](https://github.com/Open-EO/openeo-api/issues/604)): adapt the link lookup if the outcome differs.
+- Out of scope: load property filters (`properties`, `max_cloud_cover`) in the search probe
+  (too many details to get right, the resulting over-estimate of the temporal size is acceptable).
 - Deferred: `Connection`-based opt-out for the extra network calls; per band grid matching
   (STAC 1.1 `bands`/legacy `eo:bands` by name, never by asset key); collection extent fallback for unknown extents;
   `step`-based pixel count after `resample_spatial`; re-estimation after other processes.
