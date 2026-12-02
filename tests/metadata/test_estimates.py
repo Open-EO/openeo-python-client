@@ -1,3 +1,4 @@
+import datetime
 import json
 from typing import Callable, Iterator, List
 from unittest import mock
@@ -11,9 +12,9 @@ from openeo.metadata import (
     BandDimension,
     CollectionMetadata,
     CubeMetadata,
-    EstimatedSize,
     SpatialDimension,
     TemporalDimension,
+    _EstimatedSize,
 )
 from openeo.metadata._estimates import StacSizeEstimator, with_estimated_dimension_sizes
 from openeo.util import BBoxDict
@@ -30,10 +31,7 @@ COLLECTION = {
     "license": "proprietary",
     "extent": {"spatial": {"bbox": [[-180, -90, 180, 90]]}, "temporal": {"interval": [[None, None]]}},
     "links": [{"rel": "root", "href": ROOT_URL}],
-    "item_assets": {
-        "B02": {"proj:transform": [10, 0, 0, 0, -10, 0], "proj:code": "EPSG:32631"},
-        "B05": {"proj:transform": [20, 0, 0, 0, -20, 0], "proj:code": "EPSG:32631"},
-    },
+    "item_assets": {"B02": {"gsd": 10}, "B05": {"gsd": 20}},
 }
 ROOT = {
     "type": "Catalog",
@@ -48,10 +46,22 @@ ROOT = {
 }
 
 
+def item(datetime="2024-01-10T10:00:00Z", crs="EPSG:32631", **asset_transforms) -> dict:
+    """STAC item (as returned by the probe search request) with given `proj:transform` per asset."""
+    return {
+        "properties": {"datetime": datetime, "proj:code": crs},
+        "assets": {k: {"proj:transform": t} for k, t in asset_transforms.items()},
+    }
+
+
+S2_ITEM = item(B02=[10, 0, 0, 0, -10, 0], B05=[20, 0, 0, 0, -20, 0])
+
+
 @pytest.fixture
 def stac(requests_mock):
     requests_mock.get(COLLECTION_URL, json=COLLECTION)
     requests_mock.get(ROOT_URL, json=ROOT)
+    requests_mock.post(SEARCH_URL, json={"features": [S2_ITEM]})
     return requests_mock
 
 
@@ -61,8 +71,8 @@ def bbox(west=5, south=51, east=5.1, north=51.1, crs=4326) -> BBoxDict:
 
 class TestEstimatedSize:
     def test_value_and_str(self):
-        assert EstimatedSize(12345).value == 12345
-        assert str(EstimatedSize(12345)) == "~12,345"
+        assert _EstimatedSize(12345).value == 12345
+        assert str(_EstimatedSize(12345)) == "~12,345"
 
     def test_lazy_evaluated_once(self):
         calls = []
@@ -71,14 +81,14 @@ class TestEstimatedSize:
             calls.append(1)
             return 5
 
-        size = EstimatedSize(f)
+        size = _EstimatedSize(f)
         assert calls == []
         assert (size.value, size.value, str(size)) == (5, 5, "~5")
         assert calls == [1]
 
     @pytest.mark.parametrize("f", [lambda: None, lambda: 1 / 0])
     def test_unknown(self, f):
-        size = EstimatedSize(f)
+        size = _EstimatedSize(f)
         assert size.value is None
         assert str(size) == "?"
 
@@ -90,27 +100,56 @@ class TestStacSizeEstimator:
         assert 650 < x < 750
         assert 1050 < y < 1150
 
-    def test_spatial_native_crs_from_search(self, requests_mock):
-        collection = {**COLLECTION, "item_assets": {"B02": {"gsd": 10}}}
-        requests_mock.get(COLLECTION_URL, json=collection)
-        requests_mock.get(ROOT_URL, json=ROOT)
-        requests_mock.post(SEARCH_URL, json={"features": [{"properties": {"proj:code": "EPSG:32631"}, "assets": {}}]})
-        x, y = StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox())
-        assert 650 < x < 750
-
-    def test_spatial_non_square_resolution(self, requests_mock):
-        asset = {"proj:transform": [10, 0, 0, 0, -20, 0], "proj:code": "EPSG:32631"}
-        requests_mock.get(COLLECTION_URL, json={**COLLECTION, "item_assets": {"a": asset}})
+    def test_spatial_non_square_resolution(self, stac):
+        stac.post(SEARCH_URL, json={"features": [item(a=[10, 0, 0, 0, -20, 0])]})
         x, y = StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(
             bbox=bbox(500000, 5650000, 501000, 5651000, crs=32631)
         )
         assert (x, y) == (100, 50)
 
-    def test_spatial_native_crs_degrees(self, requests_mock):
-        asset = {"proj:transform": [0.25, 0, 0, 0, -0.25, 0], "proj:code": "EPSG:4326"}
-        requests_mock.get(COLLECTION_URL, json={**COLLECTION, "item_assets": {"a": asset}})
+    def test_spatial_native_crs_degrees(self, stac):
+        stac.post(SEARCH_URL, json={"features": [item(crs="EPSG:4326", a=[0.25, 0, 0, 0, -0.25, 0])]})
         x, y = StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox(5, 51, 6, 53))
         assert (x, y) == (4, 8)
+
+    def test_spatial_item_level_transform(self, stac):
+        feature = item(crs="EPSG:4326", a={})
+        feature["properties"]["proj:transform"] = [0.25, 0, 0, 0, -0.25, 0]
+        feature["assets"] = {"a": {}}
+        stac.post(SEARCH_URL, json={"features": [feature]})
+        x, y = StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox(5, 51, 6, 53))
+        assert (x, y) == (4, 8)
+
+    @pytest.mark.parametrize(
+        ["crs", "gsd", "expected"],
+        [
+            # UTM: `gsd` as resolution
+            ("EPSG:32631", 10, (732, 1132)),
+            # LAEA Europe
+            ("EPSG:3035", 10, (775, 1158)),
+            # Lon/lat: equal-angle approximation (0.01 degree)
+            ("EPSG:4326", 1113.2, (10, 10)),
+            # Web Mercator: map units are not ground meters
+            ("EPSG:3857", 10, None),
+            # Projected CRS in US survey feet
+            ("EPSG:2263", 10, None),
+        ],
+    )
+    def test_spatial_gsd(self, stac, crs, gsd, expected):
+        """No `proj:transform` in probed items: fall back on `gsd` of the collection, depending on the native CRS."""
+        stac.get(COLLECTION_URL, json={**COLLECTION, "item_assets": {"B02": {"gsd": gsd + 10}, "B03": {"gsd": gsd}}})
+        stac.post(SEARCH_URL, json={"features": [item(crs=crs)]})
+        assert StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox()) == expected
+
+    def test_spatial_gsd_from_summaries(self, stac):
+        stac.get(COLLECTION_URL, json={**COLLECTION, "item_assets": {}, "summaries": {"gsd": [20, 10]}})
+        stac.post(SEARCH_URL, json={"features": [item()]})
+        x, y = StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox())
+        assert 650 < x < 750
+
+    def test_spatial_gsd_without_crs(self, stac):
+        stac.post(SEARCH_URL, json={"features": [{"properties": {}, "assets": {}}]})
+        assert StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox()) is None
 
     def test_spatial_antimeridian(self, stac):
         x, y = StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox(179.95, 0, -179.95, 0.1))
@@ -120,14 +159,30 @@ class TestStacSizeEstimator:
         "collection",
         [
             {**COLLECTION, "item_assets": "nope"},
-            {**COLLECTION, "item_assets": {"a": {"proj:transform": "bad"}}},
             {**COLLECTION, "summaries": {"gsd": ["x"]}, "item_assets": {}},
             {"type": "Feature"},
             {},
         ],
     )
-    def test_malformed_metadata(self, requests_mock, collection):
-        requests_mock.get(COLLECTION_URL, json=collection)
+    def test_malformed_metadata(self, stac, collection):
+        stac.get(COLLECTION_URL, json=collection)
+        stac.post(SEARCH_URL, json={"features": [item()]})
+        assert StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox()) is None
+
+    @pytest.mark.parametrize(
+        "features",
+        [
+            "nope",
+            ["nope"],
+            [{"properties": "nope", "assets": "nope"}],
+            [item(a="bad")],
+            [item(a=[10, 0, 0, 0, "x", 0])],
+            [item(crs="nope", a=[10, 0, 0, 0, -10, 0])],
+        ],
+    )
+    def test_malformed_items(self, stac, features):
+        stac.get(COLLECTION_URL, json={**COLLECTION, "item_assets": {}})
+        stac.post(SEARCH_URL, json={"features": features})
         assert StacSizeEstimator(COLLECTION_URL).estimate_spatial_dimension_sizes(bbox=bbox()) is None
 
     def test_collection_not_found(self, requests_mock):
@@ -158,7 +213,7 @@ class TestStacSizeEstimator:
         assert [r.method for r in stac.request_history].count("POST") == 1
         assert stac.last_request.json()["datetime"] == "2024-01-01T00:00:00Z/.."
 
-    def test_temporal_extrapolate_items_per_day(self, stac):
+    def test_temporal_extrapolate_number_matched(self, stac):
         """Partial page (PROBAV-like): 2 tiles per day, page cut off halfway a day, item outside interval."""
         days = [f"2015-09-{d:02d}" for d in range(3, 0, -1)] + [f"2015-08-{d:02d}" for d in range(31, 21, -1)]
         datetimes = [f"{d}T00:00:00Z" for d in days for _ in range(2)][:25]
@@ -169,8 +224,29 @@ class TestStacSizeEstimator:
         size = StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(
             bbox=bbox(), datetime=("2015-06-15", "2015-09-03")
         )
-        # 162 matched items, minus 2 at (exclusive) end of interval, 2 items per day
-        assert size == 80
+        # 12 distinct days (in interval) in page of 25 items, 162 matched items in total
+        # (actual: 162 items, minus 2 at (exclusive) end of interval, 2 items per day = 80)
+        assert size == 78
+
+    def test_temporal_extrapolate_without_number_matched(self, stac):
+        """Full page without `numberMatched` (CDSE-like): extrapolate observation days over the full interval."""
+        # Sorted by datetime (descending): every other day, 2 tiles per day, starting at (exclusive) end of interval
+        days = [datetime.date(2024, 4, 10) - datetime.timedelta(days=2 * i) for i in range(13)]
+        datetimes = [f"{d.isoformat()}T10:00:00Z" for d in days for _ in range(2)][:25]
+        stac.post(SEARCH_URL, json={"features": [{"properties": {"datetime": d}} for d in datetimes]})
+        size = StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(
+            bbox=bbox(), datetime=("2024-01-01", "2024-04-10")
+        )
+        # 100 days, observation every other day: 50 actual
+        assert size == 48
+
+    def test_temporal_partial_page_without_number_matched(self, stac):
+        datetimes = ["2024-01-03T10:00:00Z", "2024-01-03T10:00:00Z", "2024-01-02T10:00:00Z"]
+        stac.post(SEARCH_URL, json={"features": [{"properties": {"datetime": d}} for d in datetimes]})
+        size = StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(
+            bbox=bbox(), datetime=("2024-01-01", "2024-04-10")
+        )
+        assert size == 2
 
     def test_temporal_no_search_endpoint(self, requests_mock):
         requests_mock.get(COLLECTION_URL, json=COLLECTION)
@@ -182,13 +258,25 @@ class TestStacSizeEstimator:
         assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
 
 
-def test_derived_from_stac_url():
-    def meta(links):
-        return CollectionMetadata({"id": "S2", "links": links})
-
-    assert meta([{"rel": "derived_from", "href": COLLECTION_URL}]).derived_from_stac_url() == COLLECTION_URL
-    assert meta([{"rel": "derived_from", "href": "file:///x"}]).derived_from_stac_url() is None
-    assert meta([]).derived_from_stac_url() is None
+def test_collection_metadata_get_links():
+    metadata = CollectionMetadata(
+        {
+            "id": "S2",
+            "links": [
+                {"rel": "derived_from", "href": COLLECTION_URL},
+                {"rel": "license", "href": "https://license.test", "title": "License"},
+                {"rel": "derived_from"},
+                "nope",
+            ],
+        }
+    )
+    assert [(link.rel, link.href) for link in metadata.get_links()] == [
+        ("derived_from", COLLECTION_URL),
+        ("license", "https://license.test"),
+    ]
+    assert [link.href for link in metadata.get_links(rel="derived_from")] == [COLLECTION_URL]
+    assert metadata.get_links(rel="self") == []
+    assert CollectionMetadata({"id": "S2"}).get_links() == []
 
 
 def _metadata(bbox=(5, 51, 5.1, 51.1), temporal=("2024-01-01", "2024-02-01")) -> CubeMetadata:
@@ -204,29 +292,28 @@ def _metadata(bbox=(5, 51, 5.1, 51.1), temporal=("2024-01-01", "2024-02-01")) ->
 
 class TestWithEstimatedDimensionSizes:
     def test_lazy_estimates(self, stac):
-        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})
+        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": [S2_ITEM]})
         metadata = with_estimated_dimension_sizes(_metadata(), StacSizeEstimator(COLLECTION_URL))
         assert stac.call_count == 0
         x, y = metadata.spatial_dimensions
-        assert isinstance(x.size, EstimatedSize) and isinstance(y.size, EstimatedSize)
+        assert isinstance(x.size, _EstimatedSize) and isinstance(y.size, _EstimatedSize)
         assert 650 < x.size.value < 750
         assert str(metadata.temporal_dimension.size) == "~12"
 
     @pytest.mark.parametrize(
-        ["item_assets", "expected"],
+        ["item_assets", "asset_transforms", "expected"],
         [
             # Only `gsd` in STAC metadata: openEO dimension `step` is preferred
-            ({"B02": {"gsd": 1000}}, (4, 8)),
+            ({"B02": {"gsd": 1000}}, {}, (4, 8)),
             # No grid info in STAC metadata at all
-            ({}, (4, 8)),
-            # Proper `proj:transform` (with CRS) in STAC metadata takes precedence
-            ({"B02": {"proj:transform": [0.125, 0, 0, 0, -0.125, 0], "proj:code": "EPSG:4326"}}, (8, 16)),
+            ({}, {}, (4, 8)),
+            # Proper `proj:transform` in the items takes precedence
+            ({}, {"B02": [0.125, 0, 0, 0, -0.125, 0]}, (8, 16)),
         ],
     )
-    def test_step_fallback(self, requests_mock, item_assets, expected):
-        requests_mock.get(COLLECTION_URL, json={**COLLECTION, "item_assets": item_assets})
-        requests_mock.get(ROOT_URL, json=ROOT)
-        requests_mock.post(SEARCH_URL, json={"features": [{"properties": {"proj:code": "EPSG:4326"}, "assets": {}}]})
+    def test_step_fallback(self, stac, item_assets, asset_transforms, expected):
+        stac.get(COLLECTION_URL, json={**COLLECTION, "item_assets": item_assets})
+        stac.post(SEARCH_URL, json={"features": [item(crs="EPSG:4326", **asset_transforms)]})
         metadata = CubeMetadata(
             dimensions=[
                 SpatialDimension(name="x", extent=[5, 6], crs=4326, step=0.25),
@@ -237,7 +324,7 @@ class TestWithEstimatedDimensionSizes:
         assert (x.size.value, y.size.value) == expected
 
     def test_html(self, stac):
-        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})
+        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": [S2_ITEM]})
         html = with_estimated_dimension_sizes(_metadata(), StacSizeEstimator(COLLECTION_URL))._repr_html_()
         assert "~12" in html
 
@@ -258,7 +345,7 @@ class TestWithEstimatedDimensionSizes:
     def test_exact_size_is_kept(self, stac):
         metadata = _metadata()
         metadata = metadata._clone_and_update(
-            dimensions=[metadata._dimensions[0]._with_size(100), *metadata._dimensions[1:]]
+            dimensions=[metadata._dimensions[0]._clone_and_update(size=100), *metadata._dimensions[1:]]
         )
         estimated = with_estimated_dimension_sizes(metadata, StacSizeEstimator(COLLECTION_URL))
         assert estimated.spatial_dimensions[0].size == 100
@@ -269,7 +356,9 @@ class TestWithEstimatedDimensionSizes:
         assert metadata.filter_temporal(["2024-01-01", "2024-01-05"]).temporal_dimension.size is None
         assert metadata.filter_bbox(dict(west=5, east=5.05, south=51, north=51.05)).spatial_dimensions[0].size is None
         assert metadata.resample_spatial(resolution=10).spatial_dimensions[0].size is None
-        assert metadata._without_dimension_sizes().temporal_dimension.size is None
+        without_t = metadata._without_dimension_sizes("t", "nope")
+        assert without_t.temporal_dimension.size is None
+        assert without_t.spatial_dimensions[0].size is not None
 
 
 class TestAcceptanceCases:
@@ -300,8 +389,8 @@ class TestAcceptanceCases:
 
     def test_sentinel2(self, requests_mock, stac_root):
         """Native UTM grid from the items; tiles of the same pass and multiple passes per day count as one."""
-        # Items on 12 days (2 tiles per pass, sometimes 2 passes per day), last one at (exclusive) end of interval
-        datetimes = [f"2026-09-{d:02d}T10:{m}:00Z" for d in range(3, 26, 2) for m in ["36", "36", "46"]]
+        # Items on 12 days (2 passes per day), last one at (exclusive) end of interval
+        datetimes = [f"2026-09-{d:02d}T10:{m}:00Z" for d in range(25, 2, -2) for m in ["36", "46"]]
         features = [
             {
                 "properties": {"datetime": d, "proj:code": "EPSG:32631"},
@@ -345,9 +434,7 @@ class TestAcceptanceCases:
             "properties.proj:code",
             "properties.proj:epsg",
             "properties.proj:transform",
-            "assets.B03_10m.proj:transform",
-            "assets.B03_10m.proj:code",
-            "assets.B03_10m.proj:epsg",
+            "assets",
         ]
 
     def test_copernicus_dem(self, requests_mock, stac_root):
@@ -388,7 +475,7 @@ class TestAcceptanceCases:
         x, y = cube.metadata.spatial_dimensions
         assert (x.size.value, y.size.value, cube.metadata.temporal_dimension.size.value) == (241, 361, 1)
         assert search.call_count == 1
-        assert "assets.data.proj:transform" in search.last_request.json()["fields"]["include"]
+        assert "assets" in search.last_request.json()["fields"]["include"]
 
     def test_terrascope_s5p(self, requests_mock, stac_root):
         """Item level `proj:transform` (no grid info in assets), monthly composites (`start_datetime`)"""

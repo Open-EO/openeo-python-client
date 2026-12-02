@@ -14,9 +14,9 @@ from typing import List
 from openeo.metadata import (
     BandDimension,
     Dimension,
-    EstimatedSize,
     SpatialDimension,
     TemporalDimension,
+    _EstimatedSize,
 )
 
 
@@ -31,9 +31,9 @@ def td(text: str, *, text_align: str | None = "left", escape: bool = True, eleme
 th = functools.partial(td, element="th")
 
 
-def size_text(size: int | EstimatedSize | None) -> str:
+def size_text(size: int | _EstimatedSize | None) -> str:
     """Text for dimension size: exact (int), approximate (with "~" prefix) or unknown ("?")."""
-    return "?" if size is None else str(size) if isinstance(size, EstimatedSize) else f"{size:,}"
+    return "?" if size is None else str(size) if isinstance(size, _EstimatedSize) else f"{size:,}"
 
 
 def repr_html_dimensions(dimensions: List[Dimension]) -> str:

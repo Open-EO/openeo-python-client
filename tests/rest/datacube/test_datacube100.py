@@ -26,7 +26,13 @@ from openeo.api.process import Parameter
 from openeo.internal.graph_building import PGNode
 from openeo.internal.process_graph_visitor import ProcessGraphVisitException
 from openeo.internal.warnings import UserDeprecationWarning
-from openeo.metadata import CubeMetadata, TemporalDimension
+from openeo.metadata import (
+    Band,
+    BandDimension,
+    CubeMetadata,
+    SpatialDimension,
+    TemporalDimension,
+)
 from openeo.processes import ProcessBuilder
 from openeo.rest import OpenEoClientException
 from openeo.rest.connection import Connection
@@ -4621,3 +4627,22 @@ def test_dimension_sizes_dropped_by_temporal_aggregation(con100):
     cube = DataCube(PGNode("load_collection", id="S2"), connection=con100, metadata=metadata)
     assert cube.rename_dimension("t", "time").metadata.temporal_dimension.size == 12
     assert cube.aggregate_temporal_period("month", reducer="mean").metadata.temporal_dimension.size is None
+
+
+def test_dimension_sizes_invalidation(con100):
+    metadata = CubeMetadata(
+        dimensions=[
+            SpatialDimension(name="x", extent=[0, 10], size=100),
+            SpatialDimension(name="y", extent=[0, 10], size=200),
+            TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=12),
+            BandDimension(name="bands", bands=[Band("B02")]),
+        ]
+    )
+    cube = DataCube(PGNode("load_collection", id="S2"), connection=con100, metadata=metadata)
+
+    def sizes(c: DataCube) -> list:
+        return [getattr(d, "size", None) for d in c.metadata._dimensions]
+
+    assert sizes(cube.apply_dimension("mean", dimension="t")) == [100, 200, None, None]
+    assert sizes(cube.resample_cube_temporal(cube)) == [100, 200, None, None]
+    assert sizes(cube.merge_cubes(cube)) == [None, None, None, None]

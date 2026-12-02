@@ -4,7 +4,7 @@ Best-effort, lazily computed estimates of cube dimension sizes
 based on (small) requests to the STAC (API) collection a cube was loaded from.
 
 This is only applied directly after loading a collection (``load_collection``, ``load_stac``):
-the estimates are attached to the resulting dimension metadata as :py:class:`~openeo.metadata.EstimatedSize`,
+the estimates are attached to the resulting dimension metadata as :py:class:`~openeo.metadata._EstimatedSize`,
 and are not maintained through subsequent processes.
 
 All network access happens lazily (when an estimate is actually requested, e.g. while rendering metadata in Jupyter),
@@ -29,9 +29,9 @@ from urllib3.util import Retry
 
 from openeo.metadata import (
     CubeMetadata,
-    EstimatedSize,
     SpatialDimension,
     SpatialDimensionsXY,
+    _EstimatedSize,
 )
 from openeo.metadata._extents import _EmptyExtent
 from openeo.util import BBoxDict, normalize_crs_or_passthrough, pyproj
@@ -39,26 +39,33 @@ from openeo.utils.http import DEFAULT_RETRY_FORCELIST, session_with_retries
 
 _log = logging.getLogger(__name__)
 
+# TODO: future work, deliberately left out of the initial implementation scope
+#       (see `plans/827-dimension-size-estimates.md`, https://github.com/Open-EO/openeo-python-client/issues/827):
+#   - Per band grid info (matching STAC 1.1 `bands`/legacy `eo:bands` by name, never by parsing asset keys)
+#     instead of the finest grid over all assets (which over-estimates the pixel count for cubes with coarser bands).
+#   - `spatial_extent` given as (GeoJSON) geometry or parameter: currently only a plain bbox is handled.
+#   - Pixel count based on the target grid after `resample_spatial` (dimension `step`), re-estimation after other processes.
+#   - Follow up on standardization of the "derived_from" link relation: https://github.com/Open-EO/openeo-api/issues/604
+#   - Check `conformsTo` of the STAC API for the fields extension before probing.
+
 DEFAULT_PROBE_LIMIT = 25
 DEFAULT_TIMEOUT = 2.0
 
-_MAX_PROBE_ASSET_KEYS = 20
-
-# Rough approximation of the length of 1 degree (of latitude, and of longitude at the equator).
+# Length of 1 degree (of latitude, and of longitude at the equator),
+# as commonly used to express the resolution of lon/lat grids as STAC `gsd` (meters).
 _METERS_PER_DEGREE = 111_320.0
 
 Bounds = Tuple[float, float, float, float]
 Interval = Tuple[Optional[str], Optional[str]]
 
 
-class _Grid(NamedTuple):
-    """Pixel grid (resolution along x and y) of the data of a STAC collection, as far as known."""
+class _SpatialGrid(NamedTuple):
+    """Spatial pixel grid (resolution along x and y, CRS and origin) of the data of a STAC collection."""
 
     x_resolution: float
     y_resolution: float
     # Native CRS (normalized), with resolution expressed in units of that CRS.
-    # If not known (e.g. only a STAC `gsd` is available), the resolution is in meters.
-    crs: Any = None
+    crs: Any
     # Grid origin (in native CRS, e.g. from an actual item's `proj:transform`), if known:
     # allows counting pixels aligned to the actual pixel grid.
     origin: Optional[Tuple[float, float]] = None
@@ -100,29 +107,26 @@ def _crs_from_proj_properties(props: dict) -> Any:
     return None
 
 
-def _grid_from_properties(props: dict, *, crs: Any = None, with_origin: bool = False) -> Optional[_Grid]:
+def _grid_from_proj_properties(props: dict, *, crs: Any = None) -> Optional[_SpatialGrid]:
     """
-    Pixel grid of an asset (definition), based on `proj:transform` or else `gsd`.
+    Pixel grid (with origin) of an item or item asset, based on `proj:transform` and `proj:code`/`proj:epsg`.
 
     :param crs: fallback CRS (e.g. from item properties) when the asset does not specify one
-    :param with_origin: whether to include the grid origin from `proj:transform`
-        (only meaningful for actual items, not for collection level `item_assets` definitions).
     """
     transform = props.get("proj:transform")
     if isinstance(transform, list) and len(transform) >= 6:
         x_res, y_res = _positive_number(abs(transform[0]) or None), _positive_number(abs(transform[4]) or None)
-        if x_res and y_res:
+        crs = _crs_from_proj_properties(props) or crs
+        if x_res and y_res and crs is not None:
             origin = None
-            if with_origin and all(isinstance(v, (int, float)) for v in [transform[2], transform[5]]):
+            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in [transform[2], transform[5]]):
                 origin = (float(transform[2]), float(transform[5]))
-            return _Grid(x_res, y_res, crs=_crs_from_proj_properties(props) or crs, origin=origin)
-    if gsd := _positive_number(props.get("gsd")):
-        return _Grid(gsd, gsd, crs=None)
+            return _SpatialGrid(x_res, y_res, crs=crs, origin=origin)
     return None
 
 
-def _finest(grids: List[Tuple[Optional[str], _Grid]]) -> Optional[Tuple[Optional[str], _Grid]]:
-    return min(grids, key=lambda g: min(g[1].x_resolution, g[1].y_resolution), default=None)
+def _finest(grids: List[_SpatialGrid]) -> Optional[_SpatialGrid]:
+    return min(grids, key=lambda g: min(g.x_resolution, g.y_resolution), default=None)
 
 
 def _parse_datetime(value: Any) -> Optional[datetime.datetime]:
@@ -145,16 +149,33 @@ def _item_datetime(feature: dict) -> Optional[datetime.datetime]:
     return _parse_datetime(props.get("datetime")) or _parse_datetime(props.get("start_datetime"))
 
 
-def _grid_with_native_crs(grid: _Grid, crs: Any) -> _Grid:
-    """Express a resolution in meters (unknown native CRS) in units of given native CRS."""
+def _grid_from_gsd(gsd: float, crs: Any) -> Optional[_SpatialGrid]:
+    """
+    Pixel grid from a STAC `gsd` (nominal ground sample distance in meters) and the native CRS of the data.
+
+    Note that `gsd` is not the pixel spacing of the actual data grid, so this is only a rough approximation,
+    and only used for CRSs where that approximation is reasonable:
+    - projected CRS in meters with low scale distortion (e.g. UTM): `gsd` as resolution,
+      but not for e.g. Web Mercator, where map units differ significantly from ground meters;
+    - lon/lat CRS: assume an equal-angle grid (common convention for `gsd` of lon/lat data):
+      `gsd` converted to degrees (at the equator) along both axes.
+    """
     native = pyproj.CRS.from_user_input(crs)
     if native.is_geographic:
-        return _Grid(grid.x_resolution / _METERS_PER_DEGREE, grid.y_resolution / _METERS_PER_DEGREE, crs=crs)
-    return grid._replace(crs=crs)
+        return _SpatialGrid(gsd / _METERS_PER_DEGREE, gsd / _METERS_PER_DEGREE, crs=crs)
+    if native.is_projected:
+        units = {a.unit_name for a in native.axis_info}
+        method = (native.coordinate_operation.method_name if native.coordinate_operation else "").lower()
+        mercator = "mercator" in method and not ("transverse" in method or "oblique" in method)
+        if units == {"metre"} and not mercator:
+            return _SpatialGrid(gsd, gsd, crs=crs)
+    return None
 
 
 def _bounds_parts(bbox: BBoxDict) -> List[Bounds]:
     """Bounds of the (one or two, when crossing the antimeridian) rectangular parts of the bounding box"""
+    # TODO: verify antimeridian support end-to-end (e.g. `filter_bbox` gives non-concrete extents for `west > east`,
+    #       STAC API support of `west > east` search bboxes, non-4326 bboxes in `_bbox_to_wgs84`).
     geometry = bbox.as_geometry()
     return [g.bounds for g in getattr(geometry, "geoms", [geometry])]
 
@@ -171,35 +192,27 @@ def _bbox_to_wgs84(bbox: BBoxDict) -> Optional[Bounds]:
     return min(p[0] for p in parts), min(p[1] for p in parts), max(p[2] for p in parts), max(p[3] for p in parts)
 
 
-def _spatial_pixel_counts(bbox: BBoxDict, grid: _Grid) -> Optional[Tuple[int, int]]:
-    """Number of pixels along x and y of given bounding box on given grid."""
-    parts = _bounds_parts(bbox)
-    bbox_crs = bbox.get("crs", 4326)
-
-    if grid.crs is not None and pyproj is not None:
-        # Preferred: stay in the native CRS of the data
-        transformer = pyproj.Transformer.from_crs(bbox_crs, grid.crs, always_xy=True)
-        bounds = [transformer.transform_bounds(*p) for p in parts]
-        if grid.origin:
-            # Count pixels of the actual pixel grid that intersect with the bounding box
-            (x0, y0), rx, ry = grid.origin, grid.x_resolution, grid.y_resolution
-
-            def cells(low: float, high: float, origin: float, res: float) -> int:
-                return max(1, math.ceil(round((high - origin) / res, 6)) - math.floor(round((low - origin) / res, 6)))
-
-            nx = sum(cells(b[0], b[2], x0, rx) for b in bounds)
-            ny = cells(min(b[1] for b in bounds), max(b[3] for b in bounds), y0, ry)
-            return nx, ny
-        width = sum(b[2] - b[0] for b in bounds)
-        height = max(b[3] for b in bounds) - min(b[1] for b in bounds)
-    elif grid.crs is None and normalize_crs_or_passthrough(bbox_crs) == 4326:
-        # Native CRS unknown, resolution in meters: rough conversion of the lon/lat bbox to meters
-        lat = (parts[0][1] + parts[0][3]) / 2
-        width = sum(p[2] - p[0] for p in parts) * _METERS_PER_DEGREE * math.cos(math.radians(lat))
-        height = (parts[0][3] - parts[0][1]) * _METERS_PER_DEGREE
-    else:
+def _spatial_pixel_counts(bbox: BBoxDict, grid: _SpatialGrid) -> Optional[Tuple[int, int]]:
+    """Number of pixels along x and y of given bounding box on given grid (in the native CRS of the grid)."""
+    if pyproj is None:
         return None
-    return max(1, math.ceil(width / grid.x_resolution)), max(1, math.ceil(height / grid.y_resolution))
+    transformer = pyproj.Transformer.from_crs(bbox.get("crs", 4326), grid.crs, always_xy=True)
+    bounds = [transformer.transform_bounds(*p) for p in _bounds_parts(bbox)]
+    if grid.origin:
+        # Count pixels of the actual pixel grid that intersect with the bounding box
+        (x0, y0), rx, ry = grid.origin, grid.x_resolution, grid.y_resolution
+
+        def cells(low: float, high: float, origin: float, res: float) -> int:
+            return max(1, math.ceil(round((high - origin) / res, 6)) - math.floor(round((low - origin) / res, 6)))
+
+        nx = sum(cells(b[0], b[2], x0, rx) for b in bounds)
+        ny = cells(min(b[1] for b in bounds), max(b[3] for b in bounds), y0, ry)
+        return nx, ny
+    width = sum(b[2] - b[0] for b in bounds)
+    height = max(b[3] for b in bounds) - min(b[1] for b in bounds)
+    return max(1, math.ceil(round(width / grid.x_resolution, 6))), max(
+        1, math.ceil(round(height / grid.y_resolution, 6))
+    )
 
 
 class _QuickRetry(Retry):
@@ -314,73 +327,34 @@ class StacSizeEstimator:
         post_links = [link for link in search_links if str(link.extra_fields.get("method", "GET")).upper() == "POST"]
         return next((link.get_absolute_href() for link in post_links + search_links), None)
 
-    def _finest_grid(self) -> Optional[Tuple[Optional[str], _Grid]]:
-        """
-        Finest grid over all item assets (or else from the summaries) according to the collection metadata,
-        together with the key of the corresponding item asset (if any).
-
-        Note: this is not specific to a subset of bands,
-        so it can over-estimate the number of pixels for cubes with only coarser bands.
-        """
+    def _collection_gsd(self) -> Optional[float]:
+        """Finest STAC `gsd` (nominal ground sample distance in meters) from the collection's `item_assets` or summaries."""
         collection = self.collection
         if not collection:
             return None
-        grids: List[Tuple[Optional[str], _Grid]] = []
-        for key, asset in self._item_assets().items():
-            if isinstance(asset, dict) and (grid := _grid_from_properties(asset)):
-                grids.append((key, grid))
-        if not grids:
-            summaries = collection.summaries.to_dict()
-            gsd = summaries.get("gsd")
-            if values := [v for v in map(_positive_number, gsd if isinstance(gsd, list) else [gsd]) if v]:
-                grids.append((None, _Grid(min(values), min(values), crs=None)))
-        return _finest(grids)
+        item_assets = collection.extra_fields.get("item_assets")
+        values = [
+            a.get("gsd") for a in (item_assets.values() if isinstance(item_assets, dict) else []) if isinstance(a, dict)
+        ]
+        summary = collection.summaries.to_dict().get("gsd")
+        values += summary if isinstance(summary, list) else [summary]
+        return min(filter(None, map(_positive_number, values)), default=None)
 
-    def _item_assets(self) -> dict:
-        item_assets = self.collection.extra_fields.get("item_assets") if self.collection else None
-        return item_assets if isinstance(item_assets, dict) else {}
-
-    def _probe_asset_keys(self) -> Optional[List[str]]:
-        """
-        Keys of the assets to get the (`proj`) grid info for in the search probe:
-        the finest asset according to the collection's `item_assets` if possible,
-        otherwise all (data) assets from `item_assets` (if any, otherwise ``None``).
-        """
-        finest = self._finest_grid()
-        if finest and finest[0]:
-            return [finest[0]]
-        item_assets = self._item_assets()
-        if not item_assets:
-            return None
-        data_keys = [k for k, a in item_assets.items() if isinstance(a, dict) and "data" in (a.get("roles") or [])]
-        return (data_keys or list(item_assets.keys()))[:_MAX_PROBE_ASSET_KEYS]
-
-    def _item_grid(self, probe: _ProbeResult) -> Optional[_Grid]:
+    @staticmethod
+    def _item_grid(probe: _ProbeResult) -> Optional[_SpatialGrid]:
         """Finest pixel grid (with origin) of the first item (of the probe) that has `proj:transform` info."""
-        keys = self._probe_asset_keys()
         for feature in probe.features:
             props = feature.get("properties")
-            item_crs = _crs_from_proj_properties(props) if isinstance(props, dict) else None
+            props = props if isinstance(props, dict) else {}
             assets = feature.get("assets")
-            assets = assets if isinstance(assets, dict) else {}
+            item_crs = _crs_from_proj_properties(props)
             grids = [
-                (k, grid)
-                for k, a in assets.items()
-                if (keys is None or k in keys)
-                and isinstance(a, dict)
-                and "proj:transform" in a
-                and (grid := _grid_from_properties(a, crs=item_crs, with_origin=True))
-                and grid.crs is not None
+                grid
+                for asset in (assets.values() if isinstance(assets, dict) else [])
+                if isinstance(asset, dict) and (grid := _grid_from_proj_properties(asset, crs=item_crs))
             ]
-            if finest := _finest(grids):
-                return finest[1]
             # Fallback: item level `proj:transform` (applying to all assets that don't override it)
-            if (
-                isinstance(props, dict)
-                and (grid := _grid_from_properties(props, with_origin=True))
-                and grid.crs is not None
-                and grid.origin is not None
-            ):
+            if grid := _finest(grids) or _grid_from_proj_properties(props):
                 return grid
         return None
 
@@ -405,12 +379,8 @@ class StacSizeEstimator:
             "properties.proj:code",
             "properties.proj:epsg",
             "properties.proj:transform",
+            "assets",
         ]
-        asset_keys = self._probe_asset_keys()
-        if asset_keys is None:
-            fields.append("assets")
-        else:
-            fields += [f"assets.{k}.{p}" for k in asset_keys for p in ["proj:transform", "proj:code", "proj:epsg"]]
         body: Dict[str, Any] = {"collections": [collection.id], "limit": self.limit, "fields": {"include": fields}}
         if bounds:
             body["bbox"] = list(bounds)
@@ -441,35 +411,29 @@ class StacSizeEstimator:
 
     @_contain_errors
     def estimate_spatial_dimension_sizes(
-        self, *, bbox: BBoxDict, datetime: Optional[Interval] = None, fallback_grid: Optional[_Grid] = None
+        self, *, bbox: BBoxDict, datetime: Optional[Interval] = None, fallback_grid: Optional[_SpatialGrid] = None
     ) -> Optional[Tuple[int, int]]:
         """
         Estimate the number of pixels along x and y of a bounding box (``west > east`` is allowed
         for lon/lat boxes crossing the antimeridian) on the (native) pixel grid of the collection.
 
-        :param fallback_grid: grid (with CRS) to use when the STAC metadata only provides
-            a resolution in meters (`gsd`) or nothing at all (e.g. from the openEO collection's dimension `step`).
+        :param fallback_grid: grid to use when the probed items have no pixel grid info
+            (e.g. from the openEO collection's dimension `step`).
         """
+        if pyproj is None:
+            return None
         bounds = _bbox_to_wgs84(bbox)
         probe = self._probe(bounds, datetime) if bounds else None
         # Preferably use the actual pixel grid of the (first) matching item
-        grid = self._item_grid(probe) if probe and pyproj is not None else None
-        if grid is None:
-            found = self._finest_grid()
-            if fallback_grid is not None and (not found or found[1].crs is None):
-                found = (None, fallback_grid)
-            if not found:
-                return None
-            grid = found[1]
-            if grid.crs is None and pyproj is not None and probe and (crs := self._probe_crs(probe)) is not None:
-                # Resolution in meters (e.g. STAC `gsd`): relate it to the native CRS of the items (e.g. UTM zone).
-                grid = _grid_with_native_crs(grid, crs)
-        return _spatial_pixel_counts(bbox, grid)
+        grid = (self._item_grid(probe) if probe else None) or fallback_grid
+        if grid is None and probe and (crs := self._probe_crs(probe)) is not None and (gsd := self._collection_gsd()):
+            grid = _grid_from_gsd(gsd, crs)
+        return _spatial_pixel_counts(bbox, grid) if grid else None
 
     @_contain_errors
     def estimate_temporal_dimension_size(self, *, bbox: BBoxDict, datetime: Optional[Interval] = None) -> Optional[int]:
         """
-        Estimate the number of items (observations) for given bounding box and temporal interval,
+        Estimate the number of observations (distinct days) for given bounding box and temporal interval,
         with a single (capped) item search request.
         """
         bounds = _bbox_to_wgs84(bbox)
@@ -490,16 +454,19 @@ class StacSizeEstimator:
             if d and (start is None or start <= d) and (end is None or d < end)
         ]
         days = set(in_interval)
-        if probe.number_matched is not None and probe.number_matched > page_size > 0:
-            # Only a partial page: extrapolate with the number of items per day,
-            # ignoring the last day of the page (which might be cut off by the page boundary).
-            complete = [d for d in in_interval if d != item_days[-1]]
-            if complete:
-                items_per_day = len(complete) / len(set(complete))
-                out_of_interval = page_size - len(in_interval)
-                return round((probe.number_matched - out_of_interval) / items_per_day)
-            return round(len(days) * probe.number_matched / page_size)
-        # Possibly just a lower bound when there are more pages (without `numberMatched`)
+        if probe.number_matched is not None:
+            if probe.number_matched > page_size > 0:
+                # Only a partial page: extrapolate
+                return round(len(days) * probe.number_matched / page_size)
+            return len(days)
+        if page_size >= self.limit and in_interval and start and end:
+            # Full page, but without the total number of matching items (e.g. CDSE):
+            # extrapolate the density of observation days, within the time span covered by the page,
+            # to the full interval, ignoring the last day of the page (which might be cut off by the page boundary).
+            complete_days = {d for d in in_interval if d != item_days[-1]}
+            span = (max(in_interval) - min(in_interval)).days + 1
+            total = (end - start).total_seconds() / (24 * 3600)
+            return max(len(days), round(len(complete_days) / span * total))
         return len(days)
 
 
@@ -515,12 +482,12 @@ def _concrete_bbox(x: SpatialDimension, y: SpatialDimension) -> Optional[BBoxDic
     return None
 
 
-def _grid_from_steps(x: SpatialDimension, y: SpatialDimension) -> Optional[_Grid]:
+def _grid_from_steps(x: SpatialDimension, y: SpatialDimension) -> Optional[_SpatialGrid]:
     """Grid from the `step` (resolution) of the spatial dimensions (e.g. from openEO collection metadata), if any."""
     crs = normalize_crs_or_passthrough(x.crs)
     x_res, y_res = _positive_number(x.step), _positive_number(y.step)
     if x_res and y_res and crs is not None and crs == normalize_crs_or_passthrough(y.crs):
-        return _Grid(x_res, y_res, crs=crs)
+        return _SpatialGrid(x_res, y_res, crs=crs)
     return None
 
 
@@ -564,16 +531,16 @@ def with_estimated_dimension_sizes(
     sizes: Dict[int, Any] = {id(d): 0 for d in [x, y, t] if d is not None and isinstance(d.extent, _EmptyExtent)}
     if bbox:
         if x is not None:
-            sizes.setdefault(id(x), EstimatedSize(lambda: spatial_sizes()[0]))
+            sizes.setdefault(id(x), _EstimatedSize(lambda: spatial_sizes()[0]))
         if y is not None:
-            sizes.setdefault(id(y), EstimatedSize(lambda: spatial_sizes()[1]))
+            sizes.setdefault(id(y), _EstimatedSize(lambda: spatial_sizes()[1]))
         if t is not None and datetime is not None:
             sizes.setdefault(
-                id(t), EstimatedSize(lambda: estimator.estimate_temporal_dimension_size(bbox=bbox, datetime=datetime))
+                id(t), _EstimatedSize(lambda: estimator.estimate_temporal_dimension_size(bbox=bbox, datetime=datetime))
             )
 
     dimensions = [
-        d._with_size(sizes[id(d)]) if id(d) in sizes and getattr(d, "size", None) is None else d
+        d._clone_and_update(size=sizes[id(d)]) if id(d) in sizes and getattr(d, "size", None) is None else d
         for d in metadata._dimensions
     ]
     return metadata._clone_and_update(dimensions=dimensions)

@@ -23,6 +23,7 @@ import pystac.extensions.item_assets
 from openeo.api.process import Parameter
 from openeo.internal.jupyter import render_component
 from openeo.metadata._extents import NumericalInterval, _EmptyExtent, _NonConcreteExtent
+from openeo.rest.models.general import Link
 from openeo.util import BBoxDict, Rfc3339, deep_get, normalize_crs_or_passthrough
 from openeo.utils.datetime import DateTimeInterval
 from openeo.utils.normalize import normalize_resample_resolution, unique
@@ -48,7 +49,7 @@ class DimensionAlreadyExistsException(MetadataException):
 _PARAMETERIZED_VALUE = object()
 
 
-class EstimatedSize:
+class _EstimatedSize:
     """
     Wrapper for the size (number of labels/pixels/...) of a dimension that is only an approximation,
     as opposed to an exact size (plain ``int``).
@@ -56,6 +57,14 @@ class EstimatedSize:
     The value can be given directly, or as a callable that is evaluated lazily (and only once),
     e.g. when an estimate involves expensive (network) operations that should only be done when it is actually needed.
     A callable can return ``None`` (or fail) to indicate that no estimate could be made.
+
+    Note that this class combines two aspects that are not necessarily related:
+    being approximate (how the value should be presented, e.g. with a "~" prefix)
+    and lazy evaluation (how/when the value is obtained).
+    These are not decoupled (yet), as there are no use cases (yet) for lazy exact sizes or eager approximate sizes.
+
+    .. warning::
+        This is an internal, experimental helper, with an API that is subject to change.
     """
 
     __slots__ = ("_value", "_resolved")
@@ -137,7 +146,7 @@ class SpatialDimension(Dimension):
         extent: Tuple[float, float] | List[float] | NumericalInterval | _NonConcreteExtent | _EmptyExtent,
         crs: str | int | dict | None = DEFAULT_CRS,
         step=None,
-        size: int | EstimatedSize | None = None,
+        size: int | _EstimatedSize | None = None,
     ):
         """
         @param name:
@@ -148,7 +157,7 @@ class SpatialDimension(Dimension):
             Defaults to EPSG code 4326.
         @param step: The space between the values. Use null for irregularly spaced steps.
         @param size: (optional) number of pixels along this dimension, as exact ``int``
-            or as an approximation (``EstimatedSize``).
+            or as an approximation (``_EstimatedSize``).
         """
         super().__init__(type="spatial", name=name)
         # TODO: eliminate guessing of axis from name, and make axis a properly required argument (without None as default).
@@ -160,15 +169,14 @@ class SpatialDimension(Dimension):
         self.step = step
         self.size = size
 
-    def rename(self, name) -> Dimension:
-        return SpatialDimension(
-            name=name, axis=self.axis, extent=self.extent, crs=self.crs, step=self.step, size=self.size
-        )
+    def _clone_and_update(self, **kwargs) -> SpatialDimension:
+        """Create a new instance, with some fields updated."""
+        fields = dict(name=self.name, axis=self.axis, extent=self.extent, crs=self.crs, step=self.step, size=self.size)
+        fields.update(kwargs)
+        return SpatialDimension(**fields)
 
-    def _with_size(self, size: int | EstimatedSize | None) -> SpatialDimension:
-        return SpatialDimension(
-            name=self.name, axis=self.axis, extent=self.extent, crs=self.crs, step=self.step, size=size
-        )
+    def rename(self, name) -> Dimension:
+        return self._clone_and_update(name=name)
 
     def filter_extent(
         self,
@@ -245,11 +253,11 @@ class TemporalDimension(Dimension):
         name: str,
         *,
         extent: Tuple[str | None, str | None] | List[str | None] | _NonConcreteExtent | _EmptyExtent | None,
-        size: int | EstimatedSize | None = None,
+        size: int | _EstimatedSize | None = None,
     ):
         """
         :param size: (optional) number of labels (e.g. observations) along this dimension,
-            as exact ``int`` or as an approximation (``EstimatedSize``).
+            as exact ``int`` or as an approximation (``_EstimatedSize``).
         """
         super().__init__(type="temporal", name=name)
         # TODO: ideally we do some validation/normalization of the extent,
@@ -258,11 +266,14 @@ class TemporalDimension(Dimension):
         self.extent = extent or (None, None)
         self.size = size
 
-    def rename(self, name) -> Dimension:
-        return TemporalDimension(name=name, extent=self.extent, size=self.size)
+    def _clone_and_update(self, **kwargs) -> TemporalDimension:
+        """Create a new instance, with some fields updated."""
+        fields = dict(name=self.name, extent=self.extent, size=self.size)
+        fields.update(kwargs)
+        return TemporalDimension(**fields)
 
-    def _with_size(self, size: int | EstimatedSize | None) -> TemporalDimension:
-        return TemporalDimension(name=self.name, extent=self.extent, size=size)
+    def rename(self, name) -> Dimension:
+        return self._clone_and_update(name=name)
 
     def rename_labels(self, target, source) -> Dimension:
         # TODO should we check if the extent has changed with the new labels?
@@ -520,15 +531,19 @@ class CubeMetadata:
             dimensions = self._dimensions
         return cls(dimensions=dimensions, **kwargs)
 
-    def _without_dimension_sizes(self) -> CubeMetadata:
+    def _without_dimension_sizes(self, *names: str) -> CubeMetadata:
         """
-        Create a new instance without (estimated) sizes of the dimensions,
-        for processes that change the dimension labels/pixels in a way that invalidates these sizes.
+        Create a new instance where the given dimensions have no (estimated) size anymore,
+        e.g. for processes that change the labels of these dimensions in a way that invalidates their size.
+        Unknown dimension names (or dimensions without size) are ignored.
         """
-        if not any(getattr(d, "size", None) is not None for d in self._dimensions or []):
+        if not any(d.name in names and getattr(d, "size", None) is not None for d in self._dimensions or []):
             return self
         return self._clone_and_update(
-            dimensions=[d._with_size(None) if getattr(d, "size", None) is not None else d for d in self._dimensions]
+            dimensions=[
+                d._clone_and_update(size=None) if d.name in names and getattr(d, "size", None) is not None else d
+                for d in self._dimensions
+            ]
         )
 
     def dimension_names(self) -> Union[List[str], None]:
@@ -911,17 +926,20 @@ class CollectionMetadata(CubeMetadata):
 
         return dimensions
 
-    def derived_from_stac_url(self) -> Optional[str]:
+    def get_links(self, rel: Optional[str] = None) -> List[Link]:
         """
-        URL of the STAC collection this collection was derived from, if any
-        (according to a "derived_from" link, which is not standard, but commonly provided by backends).
+        Get the links of the collection metadata, optionally filtered on link relation type ``rel``.
+        Invalid links (e.g. without ``rel`` or ``href``) are skipped.
         """
-        for link in self._orig_metadata.get("links") or []:
-            if isinstance(link, dict) and link.get("rel") == "derived_from":
-                href = link.get("href")
-                if isinstance(href, str) and href.startswith(("http://", "https://")):
-                    return href
-        return None
+        links = self._orig_metadata.get("links")
+        return [
+            Link.from_dict(link)
+            for link in (links if isinstance(links, list) else [])
+            if isinstance(link, dict)
+            and isinstance(link.get("rel"), str)
+            and isinstance(link.get("href"), str)
+            and (rel is None or link["rel"] == rel)
+        ]
 
     def _clone_and_update(
         self, metadata: dict = None, dimensions: List[Dimension] = None, **kwargs

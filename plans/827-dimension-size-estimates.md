@@ -26,6 +26,22 @@ Some target use cases that should be supported by the implementation:
     - 702 pixels along x-dimension
     - 1114 pixels along y-dimension
 
+-   `SENTINEL2_L2A` with large time window on CDSE
+    ```
+    connection = openeo.connect(url="https://openeo.dataspace.copernicus.eu/")
+    cube = connection.load_collection(
+        "SENTINEL2_L2A",
+        spatial_extent={"west": 3, "south": 51, "east": 3.01, "north": 51.01},
+        temporal_extent=["2025-01-01", "2026-09-01"],
+        bands=["B03"],
+    )
+    ```
+    estimated sizes should be reasonably close to shape of actual download:
+    - 1 band
+    - 288 distinct timestamps
+    - 71 pixels along x-dimension
+    - 112 pixels along y-dimension
+
 -   `_OS_SENTINEL2_L2A` on CDSE: same use case as `SENTINEL2_L2A`, but with another underlying STAC API
 
 -   `COPERNICUS_30` on CDSE
@@ -107,17 +123,22 @@ Some target use cases that should be supported by the implementation:
     - 1759 pixels along x-dimension
     - 370 pixels along y-dimension
 
-Status: all matched exactly (live check, December 2026).
+Status (live check after the third review round): all exact, except
+`SENTINEL2_L2A` long time window ~290 (vs 288, no `numberMatched`) and `PROBAV_L3_S1_TOC_1KM` ~78 (vs 80).
 
 ## Design
 
 ### Metadata model (`openeo/metadata/__init__.py`)
 - `SpatialDimension` and `TemporalDimension` get an optional, immutable `size` constructor argument:
-  `int` (exact) or `EstimatedSize` (approximate); `None` is unknown.
+  `int` (exact) or `_EstimatedSize` (approximate); `None` is unknown.
   Dimension `__repr__`/`__eq__` are not affected.
-- `EstimatedSize` wraps an approximate value or a lazy callable, evaluated at most once
+- `_EstimatedSize` wraps an approximate value or a lazy callable, evaluated at most once
   (no network calls in `load_collection`/`load_stac` itself, only when e.g. rendered in Jupyter).
   Failure or `None` renders as `?`, otherwise `~1,234`. The Jupyter "Size" column renders `int` as exact.
+  It deliberately combines two aspects: laziness (how/when the value is obtained) and being approximate
+  (how it is presented). No use cases yet for lazy exact or eager approximate sizes, so not decoupled (YAGNI);
+  documented in the class docstring.
+  Not public API (underscore prefix, in `openeo.metadata`).
 - Dimensions get a generic `_clone_and_update(**kwargs)` (mirroring `CubeMetadata._clone_and_update`,
   a step towards the "immutable data classes" TODO) instead of dedicated `_with_size` helpers.
 - `CollectionMetadata.get_links(rel: Optional[str] = None) -> List[Link]`, reusing
@@ -125,19 +146,20 @@ Status: all matched exactly (live check, December 2026).
 
 ### Wiring (`openeo/rest/datacube.py`)
 - At the end of `load_collection`/`load_stac`: `with_estimated_dimension_sizes(metadata, StacSizeEstimator(url),
-  spatial_extent=...)` (module `openeo.metadata._estimates`) adds lazy `EstimatedSize`s to the spatial/temporal
+  spatial_extent=...)` (module `openeo.metadata._estimates`) adds lazy `_EstimatedSize`s to the spatial/temporal
   dimensions, based on their final (filtered) extents, falling back on the `spatial_extent` bbox argument
   when the dimension extents are not concrete (e.g. non-4326 dimensions).
   Nothing estimator related is attached to `CubeMetadata`.
 - STAC URL: `load_stac` uses its own URL; `load_collection` uses the (non-standard, but commonly provided)
   `derived_from` link of the openEO collection (http(s) `href` only). No link: no estimates.
+  Standardization of this link relation is proposed in [Open-EO/openeo-api#604](https://github.com/Open-EO/openeo-api/issues/604).
 - Staleness: no re-estimation. Operations that rebuild a dimension (`filter_*`, `resample_spatial`, ...)
   naturally lose the size; `rename*` keeps it. Operations that change labels but keep the dimension object
-  drop the affected size explicitly (small `CubeMetadata` helper, clearing the size of a dimension by name):
+  drop the affected size explicitly (`CubeMetadata._without_dimension_sizes(*names)`):
   - `aggregate_temporal`, `aggregate_temporal_period`, `resample_cube_temporal`: temporal size;
   - `apply_dimension`: size of the processed dimension;
   - `merge_cubes`: spatial and temporal sizes;
-  - `apply_neighborhood`: sizes are kept (labels are preserved).
+  - `apply_neighborhood`: no metadata tracking at all (unchanged).
 
 ### Estimator (`openeo/metadata/_estimates.py`, `StacSizeEstimator`)
 - Parsing with `pystac` (collection, API root `search` link, summaries); `item_assets` as plain dicts.
@@ -152,30 +174,44 @@ Status: all matched exactly (live check, December 2026).
 - **Spatial**: pixel grid chain, first match wins:
   1. `proj:transform` + CRS (with origin) of the first matching item: finest asset grid, else item level grid;
   2. openEO collection dimension `step` + CRS (e.g. `PROBAV_L3_S1_TOC_1KM`);
-  3. STAC `gsd` (`item_assets` or `summaries`), with the native CRS from the probe,
-     or a rough meters to degrees conversion for lon/lat bounding boxes.
+  3. STAC `gsd` (`item_assets` or `summaries`), only with a known native CRS (from the probe), see "GSD" below.
 
   The bbox is transformed to the grid CRS and pixels are counted as intersecting grid cells:
   `ceil((high - origin) / res) - floor((low - origin) / res)` (or `ceil(width / res)` without origin).
   Antimeridian crossing bboxes are split in two parts, which are both counted.
 - **Temporal**: number of distinct days (item `datetime`, else `start_datetime`) in the requested interval
   (end exclusive). With `numberMatched` (or `context.matched`) larger than the page:
-  `round(distinct days * numberMatched / page size)`. Without it and a full page: lower bound.
+  `round(distinct days * numberMatched / page size)`.
+  Without it (e.g. CDSE STAC API) and a full page: extrapolate the density of observation days
+  within the time span covered by the page to the full interval:
+  `max(D, round(Dc / span * interval days))`, with `D` the distinct days of the page,
+  `Dc` the same without the last day of the page (possibly cut off by the page boundary)
+  and `span` the number of days between the first and last in-interval day of the page (inclusive).
+  E.g. `SENTINEL2_L2A` long window: ~290 (actual 288); the OpenSearch based STAC API (`numberMatched` 670)
+  gives ~322 with the `numberMatched` formula (more items per day in the page than overall).
+  Otherwise (partial page): the distinct days.
   Without usable item datetimes: `numberMatched` or the page size.
+- **GSD**: STAC `gsd` is the nominal *ground* sample distance (meters) of the sensor, not the product grid.
+  Live comparison with the actual item grids: exact for Sentinel-2 (UTM 10 m), SIS (`gsd` 11132 = 0.1°),
+  ~1% off for S5P (2200 vs 0.02°) and PROBAV (1000 vs 1/112°), but x 1.55x over-estimated for the
+  Copernicus DEM (30 vs 1.5" longitude spacing above 50°N). Policy:
+  - projected native CRS in meters with low scale distortion (e.g. UTM, LAEA): `gsd` is the resolution;
+  - not for e.g. Web Mercator (scale factor 1/cos(lat), ~1.6 at 51°N) or non-meter units: no `gsd` based grid;
+  - lon/lat native CRS: equal-angle grid, `gsd / 111320` degrees along both axes
+    (matches the provider convention seen in S5P, SIS, PROBAV);
+  - unknown native CRS: no `gsd` based estimate (drops the inconsistent cos(lat) conversion).
 - Grid info is the finest over all assets, not per band (over-estimates for cubes with only coarser bands;
   acceptable for `~` values).
 
-## Pending changes (third review round, #989)
-1. Drop `proj:transform` from collection `item_assets` (practically non-existent in the wild).
-   Verified live: the acceptance cases still match without any collection level grid info.
-2. Always request all `assets` in the probe `fields`; drop `_probe_asset_keys` and `_MAX_PROBE_ASSET_KEYS`.
-3. Simpler temporal extrapolation (see "Temporal" above), dropping the "items per day, ignoring the last page day"
-   heuristic (e.g. `PROBAV_L3_S1_TOC_1KM`: ~78 instead of 80).
-4. `Dimension._clone_and_update` instead of `_with_size`.
-5. Targeted size invalidation instead of `CubeMetadata._without_dimension_sizes()`
-   and `DataCube._metadata_without_dimension_sizes()`.
-6. `CollectionMetadata.get_links(rel=...)` instead of `derived_from_stac_url()`.
-7. Rename `_Grid` to `_SpatialGrid`.
+## Third review round (#989): done
+- Dropped `proj:transform` from collection `item_assets` (practically non-existent in the wild),
+  always request all `assets` in the probe `fields` (no more probe asset key selection).
+- Simpler temporal extrapolation (no "items per day" heuristic), plus the full-page extrapolation without
+  `numberMatched` for long time windows.
+- `Dimension._clone_and_update` instead of `_with_size`; targeted `CubeMetadata._without_dimension_sizes(*names)`.
+- `CollectionMetadata.get_links(rel=...)` instead of `derived_from_stac_url()`.
+- Renames: `_Grid` to `_SpatialGrid`, `EstimatedSize` to `_EstimatedSize`.
+- Restricted `gsd` policy (see "GSD" above).
 
 ## Catalog findings
 - CDSE `sentinel-2-l2a`: `item_assets` only have `gsd`/`proj:shape`; items have `proj:code` (UTM zone)
@@ -191,6 +227,8 @@ Status: all matched exactly (live check, December 2026).
 - Rejected: an env var opt-out (no env var feature toggles in this project); the STAC `items` link as probe
   (no guaranteed query parameter support); parsing asset keys for band matching; `pystac_client`;
   a setter or estimator object on dimensions/`CubeMetadata`; `source`/exact/lower-bound annotations.
+- Follow-up: standardization of the `derived_from` link relation
+  ([Open-EO/openeo-api#604](https://github.com/Open-EO/openeo-api/issues/604)): adapt the link lookup if the outcome differs.
 - Deferred: `Connection`-based opt-out for the extra network calls; per band grid matching
   (STAC 1.1 `bands`/legacy `eo:bands` by name, never by asset key); collection extent fallback for unknown extents;
   `step`-based pixel count after `resample_spatial`; re-estimation after other processes.
