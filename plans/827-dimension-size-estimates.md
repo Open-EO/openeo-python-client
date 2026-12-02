@@ -42,7 +42,22 @@ Some target use cases that should be supported by the implementation:
     - 71 pixels along x-dimension
     - 112 pixels along y-dimension
 
--   `_OS_SENTINEL2_L2A` on CDSE: same use case as `SENTINEL2_L2A`, but with another underlying STAC API
+-   `_OS_SENTINEL2_L2A` basic use case on CDSE: same use case as `SENTINEL2_L2A`, but with another underlying STAC API
+
+-   `_OS_SENTINEL2_L2A` on CDSE (large time window)
+    ```
+    cube = connection.load_collection(
+        "_OS_SENTINEL2_L2A",
+        spatial_extent={"west": 3, "south": 51, "east": 3.01, "north": 51.01},
+        temporal_extent=["2025-01-01", "2026-09-01"],
+        bands=["B03"],
+    )
+    ```
+    estimated sizes should be reasonably close to shape of actual download:
+    - 1 band
+    - 283 distinct timestamps
+    - 71 pixels along x-dimension
+    - 112 pixels along y-dimension
 
 -   `COPERNICUS_30` on CDSE
     ```
@@ -108,6 +123,22 @@ Some target use cases that should be supported by the implementation:
     - 158 pixels along x-dimension
     - 44 pixels along y-dimension
 
+-   `TERRASCOPE_SIS_AGROMETEOROLOGICAL_INDICATORS` with larger time window on Terrascope
+    ```
+    connection = openeo.connect(url="https://openeo.terrascope.be/")
+    cube = connection.load_collection(
+        "TERRASCOPE_SIS_AGROMETEOROLOGICAL_INDICATORS",
+        spatial_extent={"west": 3, "south": 50, "east": 4, "north": 51},
+        temporal_extent=["2022-08-15", "2025-09-03"],
+        bands=['dewpoint-temperature', 'precipitation-flux', 'solar-radiation-flux'],
+    )
+    ```
+    estimated sizes should be reasonably close to shape of actual download:
+    - 3 bands
+    - 1115 distinct timestamps
+    - 11 pixels along x-dimension
+    - 11 pixels along y-dimension
+
 -   `PROBAV_L3_S1_TOC_1KM` on Terrascope
     ```
     connection = openeo.connect(url="https://openeo.terrascope.be/")
@@ -123,8 +154,8 @@ Some target use cases that should be supported by the implementation:
     - 1759 pixels along x-dimension
     - 370 pixels along y-dimension
 
-Status (live check after the third review round): all exact, except
-`SENTINEL2_L2A` long time window ~290 (vs 288, no `numberMatched`) and `PROBAV_L3_S1_TOC_1KM` ~78 (vs 80).
+Status (live check): spatial sizes all exact; temporal sizes within 10% (deemed acceptable):
+exact, except `SENTINEL2_L2A` long window ~304 (vs 288) and `_OS_SENTINEL2_L2A` long window ~291 (vs 283).
 
 ## Design
 
@@ -180,16 +211,16 @@ Status (live check after the third review round): all exact, except
   `ceil((high - origin) / res) - floor((low - origin) / res)` (or `ceil(width / res)` without origin).
   Antimeridian crossing bboxes are split in two parts, which are both counted.
 - **Temporal**: number of distinct days (item `datetime`, else `start_datetime`) in the requested interval
-  (end exclusive). With `numberMatched` (or `context.matched`) larger than the page:
-  `round(distinct days * numberMatched / page size)`.
-  Without it (e.g. CDSE STAC API) and a full page: extrapolate the density of observation days
-  within the time span covered by the page to the full interval:
-  `max(D, round(Dc / span * interval days))`, with `D` the distinct days of the page,
-  `Dc` the same without the last day of the page (possibly cut off by the page boundary)
-  and `span` the number of days between the first and last in-interval day of the page (inclusive).
-  E.g. `SENTINEL2_L2A` long window: ~290 (actual 288); the OpenSearch based STAC API (`numberMatched` 670)
-  gives ~322 with the `numberMatched` formula (more items per day in the page than overall).
+  (end exclusive). With a full page (more items to be expected) and at least 2 distinct days:
+  extrapolate the average gap between observation days within the page to the full interval:
+  `max(D, round((D - 1) / span * interval days))`, with `D` the distinct days in the page
+  and `span` the number of days between its first and last day
+  (a possibly truncated last day of the page is still a distinct day).
   Otherwise (partial page): the distinct days.
+  `numberMatched` is not used for extrapolation: it counts items (tiles, reprocessed duplicates, ...),
+  and the items per day in a single page are not representative
+  (e.g. `_OS_SENTINEL2_L2A` long window: 2.0 per day in the page vs 2.37 overall, giving +14%),
+  and it can include items outside the (end exclusive) interval (e.g. SIS: -4%).
   Without usable item datetimes: `numberMatched` or the page size.
 - **GSD**: STAC `gsd` is the nominal *ground* sample distance (meters) of the sensor, not the product grid.
   Live comparison with the actual item grids: exact for Sentinel-2 (UTM 10 m), SIS (`gsd` 11132 = 0.1°),
@@ -206,8 +237,8 @@ Status (live check after the third review round): all exact, except
 ## Third review round (#989): done
 - Dropped `proj:transform` from collection `item_assets` (practically non-existent in the wild),
   always request all `assets` in the probe `fields` (no more probe asset key selection).
-- Simpler temporal extrapolation (no "items per day" heuristic), plus the full-page extrapolation without
-  `numberMatched` for long time windows.
+- Simpler temporal extrapolation: average gap between observation days in a full page
+  (instead of item count based extrapolation with `numberMatched`), also covering long time windows.
 - `Dimension._clone_and_update` instead of `_with_size`; targeted `CubeMetadata._without_dimension_sizes(*names)`.
 - `CollectionMetadata.get_links(rel=...)` instead of `derived_from_stac_url()`.
 - Renames: `_Grid` to `_SpatialGrid`, `EstimatedSize` to `_EstimatedSize`.
@@ -218,6 +249,9 @@ Status (live check after the third review round): all exact, except
   and per asset `proj:transform`. No `numberMatched`. 2 tiles per pass, sometimes 2 passes per day.
 - CDSE `cop-dem-glo-30-dged-cog`: only `summaries` (`gsd`, `proj:code`); items have non-square EPSG:4326 pixels,
   and the search returns an item outside the requested interval.
+- CDSE OpenSearch based STAC API (`_OS_SENTINEL2_L2A`): has `numberMatched`, but more items per day
+  (e.g. duplicates) than the regular CDSE STAC API (670 items for 283 days).
+- Terrascope `numberMatched` includes items at the (exclusive) end of the interval.
 - CDSE STAC API rate-limits bursts (~4 requests per 2 s, `429` with `Retry-After: 2`).
 - Terrascope: rejects date-only search datetimes; S5P/SIS only have item level `proj:transform`;
   PROBAV only has `gsd` (1000), its openEO `step` is 1/112°.
@@ -233,4 +267,4 @@ Status (live check after the third review round): all exact, except
   (STAC 1.1 `bands`/legacy `eo:bands` by name, never by asset key); collection extent fallback for unknown extents;
   `step`-based pixel count after `resample_spatial`; re-estimation after other processes.
 - Accepted limitations: no `/search` endpoint means no temporal estimate (and only `gsd`/`step` based spatial
-  estimates); `numberMatched` counts items, not distinct timestamps (all values are labeled approximate anyway).
+  estimates); `numberMatched` (counts items, not distinct timestamps) is only used without usable item datetimes.

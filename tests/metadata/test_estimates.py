@@ -213,8 +213,8 @@ class TestStacSizeEstimator:
         assert [r.method for r in stac.request_history].count("POST") == 1
         assert stac.last_request.json()["datetime"] == "2024-01-01T00:00:00Z/.."
 
-    def test_temporal_extrapolate_number_matched(self, stac):
-        """Partial page (PROBAV-like): 2 tiles per day, page cut off halfway a day, item outside interval."""
+    def test_temporal_extrapolate_full_page(self, stac):
+        """Full page (PROBAV-like): 2 tiles per day, page cut off halfway a day, item outside interval."""
         days = [f"2015-09-{d:02d}" for d in range(3, 0, -1)] + [f"2015-08-{d:02d}" for d in range(31, 21, -1)]
         datetimes = [f"{d}T00:00:00Z" for d in days for _ in range(2)][:25]
         stac.post(
@@ -224,21 +224,21 @@ class TestStacSizeEstimator:
         size = StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(
             bbox=bbox(), datetime=("2015-06-15", "2015-09-03")
         )
-        # 12 distinct days (in interval) in page of 25 items, 162 matched items in total
-        # (actual: 162 items, minus 2 at (exclusive) end of interval, 2 items per day = 80)
-        assert size == 78
+        # 12 distinct days (in interval) in page, with 11 gaps of 1 day: daily over 80 days
+        assert size == 80
 
-    def test_temporal_extrapolate_without_number_matched(self, stac):
-        """Full page without `numberMatched` (CDSE-like): extrapolate observation days over the full interval."""
+    @pytest.mark.parametrize("number_matched", [{}, {"numberMatched": 1000}])
+    def test_temporal_extrapolate_every_other_day(self, stac, number_matched):
+        """Full page: extrapolate observation days over the full interval, regardless of `numberMatched`."""
         # Sorted by datetime (descending): every other day, 2 tiles per day, starting at (exclusive) end of interval
         days = [datetime.date(2024, 4, 10) - datetime.timedelta(days=2 * i) for i in range(13)]
         datetimes = [f"{d.isoformat()}T10:00:00Z" for d in days for _ in range(2)][:25]
-        stac.post(SEARCH_URL, json={"features": [{"properties": {"datetime": d}} for d in datetimes]})
+        stac.post(SEARCH_URL, json={**number_matched, "features": [{"properties": {"datetime": d}} for d in datetimes]})
         size = StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(
             bbox=bbox(), datetime=("2024-01-01", "2024-04-10")
         )
-        # 100 days, observation every other day: 50 actual
-        assert size == 48
+        # 100 days, observation every other day
+        assert size == 50
 
     def test_temporal_partial_page_without_number_matched(self, stac):
         datetimes = ["2024-01-03T10:00:00Z", "2024-01-03T10:00:00Z", "2024-01-02T10:00:00Z"]
@@ -292,7 +292,9 @@ def _metadata(bbox=(5, 51, 5.1, 51.1), temporal=("2024-01-01", "2024-02-01")) ->
 
 class TestWithEstimatedDimensionSizes:
     def test_lazy_estimates(self, stac):
-        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": [S2_ITEM]})
+        stac.post(
+            SEARCH_URL, json={"numberMatched": 12, "features": [{**S2_ITEM, "properties": {"proj:code": "EPSG:32631"}}]}
+        )
         metadata = with_estimated_dimension_sizes(_metadata(), StacSizeEstimator(COLLECTION_URL))
         assert stac.call_count == 0
         x, y = metadata.spatial_dimensions
@@ -324,7 +326,7 @@ class TestWithEstimatedDimensionSizes:
         assert (x.size.value, y.size.value) == expected
 
     def test_html(self, stac):
-        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": [S2_ITEM]})
+        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})
         html = with_estimated_dimension_sizes(_metadata(), StacSizeEstimator(COLLECTION_URL))._repr_html_()
         assert "~12" in html
 

@@ -444,8 +444,7 @@ class StacSizeEstimator:
         # Observations are counted as distinct days (e.g. multiple tiles of the same pass are one observation),
         # ignoring items with a datetime outside the requested interval (end exclusive, per openEO semantics).
         start, end = (_parse_datetime(d) for d in (datetime or (None, None)))
-        item_days = [d.date() for d in map(_item_datetime, probe.features) if d]
-        if not item_days:
+        if not any(map(_item_datetime, probe.features)):
             # No usable datetimes: fall back on number of items
             return probe.number_matched if probe.number_matched is not None else page_size
         in_interval = [
@@ -454,19 +453,14 @@ class StacSizeEstimator:
             if d and (start is None or start <= d) and (end is None or d < end)
         ]
         days = set(in_interval)
-        if probe.number_matched is not None:
-            if probe.number_matched > page_size > 0:
-                # Only a partial page: extrapolate
-                return round(len(days) * probe.number_matched / page_size)
-            return len(days)
-        if page_size >= self.limit and in_interval and start and end:
-            # Full page, but without the total number of matching items (e.g. CDSE):
-            # extrapolate the density of observation days, within the time span covered by the page,
-            # to the full interval, ignoring the last day of the page (which might be cut off by the page boundary).
-            complete_days = {d for d in in_interval if d != item_days[-1]}
-            span = (max(in_interval) - min(in_interval)).days + 1
+        if page_size >= self.limit and len(days) >= 2 and start and end:
+            # Full page (more items to be expected): extrapolate the average gap between observation days
+            # within the page to the full interval.
+            # Note: `numberMatched` is not used here: it counts items (e.g. tiles), not observation days,
+            # and the number of items per day can vary a lot.
+            span = (max(days) - min(days)).days
             total = (end - start).total_seconds() / (24 * 3600)
-            return max(len(days), round(len(complete_days) / span * total))
+            return max(len(days), round((len(days) - 1) / span * total))
         return len(days)
 
 
