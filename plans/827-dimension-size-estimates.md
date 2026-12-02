@@ -106,6 +106,20 @@ Some target use cases that should be supported by the implementation:
     - 538 pixels along x-dimension
     - 270 pixels along y-dimension
 
+-  `ESA_WORLDCOVER_10M_2021_V2` on CDSE (only spatial filter)
+    ```
+    connection = openeo.connect(url="https://openeo.dataspace.copernicus.eu/")
+    cube = connection.load_collection(
+        "ESA_WORLDCOVER_10M_2021_V2",
+        spatial_extent={"west": 4.44, "south": 50.22, "east": 4.66, "north": 50.33},
+    )
+    ```
+    estimated sizes should be reasonably close to shape of actual download:
+    - 1 band
+    - 1 distinct timestamp
+    - 2640 pixels along x-dimension
+    - 1320 pixels along y-dimension
+
 -   `TERRASCOPE_S5P_L3_NO2_TM` on Terrascope
     ```
     connection = openeo.connect(url="https://openeo.terrascope.be/")
