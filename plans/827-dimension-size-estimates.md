@@ -183,8 +183,10 @@ Some target use cases that should be supported by the implementation:
     - 1759 pixels along x-dimension
     - 370 pixels along y-dimension
 
-Status (live check): spatial sizes all exact; temporal sizes within 10% (deemed acceptable):
-exact, except `SENTINEL2_L2A` long window ~304 (vs 288) and `_OS_SENTINEL2_L2A` long window ~291 (vs 283).
+Status (live check): all within 10% (deemed acceptable). Spatial sizes exact, except
+`ESA_WORLDCOVER_10M_2021_V2` ~2642x1321 (vs 2640x1320). Temporal sizes exact, except
+`SENTINEL2_L2A` long window ~304 (vs 288), `_OS_SENTINEL2_L2A` long window ~290 (vs 283)
+and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
 
 ## Design
 
@@ -245,6 +247,9 @@ exact, except `SENTINEL2_L2A` long window ~304 (vs 288) and `_OS_SENTINEL2_L2A` 
   `max(D, round((D - 1) / span * interval days))`, with `D` the distinct days in the page
   and `span` the number of days between its first and last day
   (a possibly truncated last day of the page is still a distinct day).
+  If the page is sorted by descending datetime (default of all catalogs seen so far), its first item is the latest
+  overall, so the interval end is capped at that day. This also enables extrapolation for an open ended interval
+  (e.g. `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter: open ended collection extent, data up to 2026-09-01).
   Otherwise (partial page): the distinct days.
   `numberMatched` is not used for extrapolation: it counts items (tiles, reprocessed duplicates, ...),
   and the items per day in a single page are not representative

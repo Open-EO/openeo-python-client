@@ -240,6 +240,20 @@ class TestStacSizeEstimator:
         # 100 days, observation every other day
         assert size == 50
 
+    @pytest.mark.parametrize(["descending", "expected"], [(True, 49), (False, 13)])
+    def test_temporal_extrapolate_open_ended(self, stac, descending, expected):
+        """Open ended interval: only extrapolate when page is sorted descending (latest item known)."""
+        days = [datetime.date(2024, 4, 8) - datetime.timedelta(days=2 * i) for i in range(13)]
+        datetimes = [f"{d.isoformat()}T10:00:00Z" for d in days for _ in range(2)][:25]
+        if not descending:
+            datetimes = datetimes[::-1]
+        stac.post(SEARCH_URL, json={"features": [{"properties": {"datetime": d}} for d in datetimes]})
+        size = StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(
+            bbox=bbox(), datetime=("2024-01-02", None)
+        )
+        # Every other day from 2024-01-02 up to (latest) 2024-04-08: 49 observations
+        assert size == expected
+
     def test_temporal_partial_page_without_number_matched(self, stac):
         datetimes = ["2024-01-03T10:00:00Z", "2024-01-03T10:00:00Z", "2024-01-02T10:00:00Z"]
         stac.post(SEARCH_URL, json={"features": [{"properties": {"datetime": d}} for d in datetimes]})

@@ -149,6 +149,10 @@ def _item_datetime(feature: dict) -> Optional[datetime.datetime]:
     return _parse_datetime(props.get("datetime")) or _parse_datetime(props.get("start_datetime"))
 
 
+def _start_of_next_day(d: datetime.datetime) -> datetime.datetime:
+    return datetime.datetime.combine(d.date() + datetime.timedelta(days=1), datetime.time(), tzinfo=d.tzinfo)
+
+
 def _grid_from_gsd(gsd: float, crs: Any) -> Optional[_SpatialGrid]:
     """
     Pixel grid from a STAC `gsd` (nominal ground sample distance in meters) and the native CRS of the data.
@@ -448,19 +452,25 @@ class StacSizeEstimator:
             # No usable datetimes: fall back on number of items
             return probe.number_matched if probe.number_matched is not None else page_size
         in_interval = [
-            d.date()
+            d
             for d in map(_item_datetime, probe.features)
             if d and (start is None or start <= d) and (end is None or d < end)
         ]
-        days = set(in_interval)
-        if page_size >= self.limit and len(days) >= 2 and start and end:
+        days = {d.date() for d in in_interval}
+        if page_size >= self.limit and len(days) >= 2 and start:
             # Full page (more items to be expected): extrapolate the average gap between observation days
             # within the page to the full interval.
             # Note: `numberMatched` is not used here: it counts items (e.g. tiles), not observation days,
             # and the number of items per day can vary a lot.
-            span = (max(days) - min(days)).days
-            total = (end - start).total_seconds() / (24 * 3600)
-            return max(len(days), round((len(days) - 1) / span * total))
+            if all(a >= b for a, b in zip(in_interval, in_interval[1:])):
+                # Items sorted by descending datetime (common default): the first one is the latest overall,
+                # so the interval effectively ends there (also covering an open ended interval).
+                latest = _start_of_next_day(in_interval[0])
+                end = min(end, latest) if end else latest
+            if end:
+                span = (max(days) - min(days)).days
+                total = (end - start).total_seconds() / (24 * 3600)
+                return max(len(days), round((len(days) - 1) / span * total))
         return len(days)
 
 
