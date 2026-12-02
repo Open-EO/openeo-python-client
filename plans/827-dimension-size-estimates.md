@@ -91,6 +91,21 @@ Some target use cases that should be supported by the implementation:
     - 538 pixels along x-dimension
     - 270 pixels along y-dimension
 
+-   `CLMS_ETA_GLOBAL_300M_10DAILY_V1` on CDSE (no temporal filter)
+    ```
+    connection = openeo.connect(url="https://openeo.dataspace.copernicus.eu/")
+    cube = connection.load_collection(
+        "CLMS_ETA_GLOBAL_300M_10DAILY_V1",
+        spatial_extent={"west": 3.1, "south": 50.8, "east": 4.7, "north": 51.6},
+        bands=["e_ensemble", "et_ensemble"]
+    )
+    ```
+    estimated sizes should be reasonably close to shape of actual download:
+    - 2 bands
+    - 31 distinct timestamps
+    - 538 pixels along x-dimension
+    - 270 pixels along y-dimension
+
 -   `TERRASCOPE_S5P_L3_NO2_TM` on Terrascope
     ```
     connection = openeo.connect(url="https://openeo.terrascope.be/")
