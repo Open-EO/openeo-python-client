@@ -59,7 +59,7 @@ class _EstimatedSize:
     A callable can return ``None`` (or fail) to indicate that no estimate could be made.
 
     Note that this class combines two aspects that are not necessarily related:
-    being approximate (how the value should be presented, e.g. with a "~" prefix)
+    being approximate (how the value should be presented, e.g. with a "≈" prefix)
     and lazy evaluation (how/when the value is obtained).
     These are not decoupled (yet), as there are no use cases (yet) for lazy exact sizes or eager approximate sizes.
 
@@ -86,7 +86,7 @@ class _EstimatedSize:
 
     def __str__(self) -> str:
         value = self.value
-        return f"~{value:,}" if value is not None else "?"
+        return f"≈{value:,}" if value is not None else "?"
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self._value if self._resolved else '<lazy>'!r})"

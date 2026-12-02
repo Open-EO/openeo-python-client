@@ -77,11 +77,11 @@ def test_th():
         ),
         (
             SpatialDimension(name="y", extent=[50, 52]),
-            "<tr><td>y</td><td>spatial</td><td>?</td><td>extent: [50, 52]</td></tr>",
+            '<tr><td>y</td><td>spatial</td><td><abbr title="Unknown size">?</abbr></td><td>extent: [50, 52]</td></tr>',
         ),
         (
             TemporalDimension(name="t", extent=["2026-10-01", "2026-10-20"]),
-            "<tr><td>t</td><td>temporal</td><td>?</td><td>extent: [&#x27;2026-10-01&#x27;, &#x27;2026-10-20&#x27;]</td></tr>",
+            '<tr><td>t</td><td>temporal</td><td><abbr title="Unknown size">?</abbr></td><td>extent: [&#x27;2026-10-01&#x27;, &#x27;2026-10-20&#x27;]</td></tr>',
         ),
     ],
 )
@@ -110,10 +110,10 @@ def test_render_dimensions_html_basic():
             <table>
             <thead><tr><th>Dimension</th><th>Type</th><th>Size</th><th>Labels / Extent</th></tr></thead>
             <tbody>
-                <tr><td>t</td><td>temporal</td><td>?</td><td>extent: [&#x27;2026-10-01&#x27;, &#x27;2026-11-12&#x27;]</td></tr>
+                <tr><td>t</td><td>temporal</td><td><abbr title=\"Unknown size\">?</abbr></td><td>extent: [&#x27;2026-10-01&#x27;, &#x27;2026-11-12&#x27;]</td></tr>
                 <tr><td>bands</td><td>bands</td><td>2</td><td>bands: B2, B3</td></tr>
-                <tr><td>x</td><td>spatial</td><td>?</td><td>extent: [2, 7]</td></tr>
-                <tr><td>y</td><td>spatial</td><td>?</td><td>extent: [49, 52]</td></tr>
+                <tr><td>x</td><td>spatial</td><td><abbr title=\"Unknown size\">?</abbr></td><td>extent: [2, 7]</td></tr>
+                <tr><td>y</td><td>spatial</td><td><abbr title=\"Unknown size\">?</abbr></td><td>extent: [49, 52]</td></tr>
             </tbody>
             </table>
         """

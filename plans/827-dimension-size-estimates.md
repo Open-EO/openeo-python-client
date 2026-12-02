@@ -196,7 +196,9 @@ and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
   Dimension `__repr__`/`__eq__` are not affected.
 - `_EstimatedSize` wraps an approximate value or a lazy callable, evaluated at most once
   (no network calls in `load_collection`/`load_stac` itself, only when e.g. rendered in Jupyter).
-  Failure or `None` renders as `?`, otherwise `~1,234`. The Jupyter "Size" column renders `int` as exact.
+  Failure or `None` renders as `?`, otherwise `≈1,234` (originally `~`, but that was misread as a minus sign).
+  The Jupyter "Size" column renders `int` as exact; approximate and unknown sizes get an explanatory
+  tooltip (`<abbr title=...>`, dotted underline as hover hint).
   It deliberately combines two aspects: laziness (how/when the value is obtained) and being approximate
   (how it is presented). No use cases yet for lazy exact or eager approximate sizes, so not decoupled (YAGNI);
   documented in the class docstring.
@@ -266,7 +268,7 @@ and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
     (matches the provider convention seen in S5P, SIS, PROBAV);
   - unknown native CRS: no `gsd` based estimate (drops the inconsistent cos(lat) conversion).
 - Grid info is the finest over all assets, not per band (over-estimates for cubes with only coarser bands;
-  acceptable for `~` values).
+  acceptable for `≈` values).
 
 ## Third review round (#989): done
 - Dropped `proj:transform` from collection `item_assets` (practically non-existent in the wild),

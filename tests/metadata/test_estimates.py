@@ -72,7 +72,7 @@ def bbox(west=5, south=51, east=5.1, north=51.1, crs=4326) -> BBoxDict:
 class TestEstimatedSize:
     def test_value_and_str(self):
         assert _EstimatedSize(12345).value == 12345
-        assert str(_EstimatedSize(12345)) == "~12,345"
+        assert str(_EstimatedSize(12345)) == "≈12,345"
 
     def test_lazy_evaluated_once(self):
         calls = []
@@ -83,7 +83,7 @@ class TestEstimatedSize:
 
         size = _EstimatedSize(f)
         assert calls == []
-        assert (size.value, size.value, str(size)) == (5, 5, "~5")
+        assert (size.value, size.value, str(size)) == (5, 5, "≈5")
         assert calls == [1]
 
     @pytest.mark.parametrize("f", [lambda: None, lambda: 1 / 0])
@@ -314,7 +314,7 @@ class TestWithEstimatedDimensionSizes:
         x, y = metadata.spatial_dimensions
         assert isinstance(x.size, _EstimatedSize) and isinstance(y.size, _EstimatedSize)
         assert 650 < x.size.value < 750
-        assert str(metadata.temporal_dimension.size) == "~12"
+        assert str(metadata.temporal_dimension.size) == "≈12"
 
     @pytest.mark.parametrize(
         ["item_assets", "asset_transforms", "expected"],
@@ -342,7 +342,9 @@ class TestWithEstimatedDimensionSizes:
     def test_html(self, stac):
         stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})
         html = with_estimated_dimension_sizes(_metadata(), StacSizeEstimator(COLLECTION_URL))._repr_html_()
-        assert "~12" in html
+        assert (
+            '<abbr title="Estimate, based on quick STAC metadata probing (actual size may differ)">≈12</abbr>' in html
+        )
 
     def test_source_metadata_unchanged(self, stac):
         original = _metadata()
