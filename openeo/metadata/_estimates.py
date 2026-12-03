@@ -422,7 +422,9 @@ class StacSizeEstimator:
         return _spatial_pixel_counts(bbox, grid) if grid else None
 
     @_contain_errors
-    def estimate_temporal_dimension_size(self, *, bbox: BBoxDict, datetime: Optional[Interval] = None) -> Optional[int]:
+    def estimate_temporal_dimension_size(
+        self, *, bbox: BBoxDict, datetime: Optional[Interval] = None, exclusive_end: Optional[str] = None
+    ) -> Optional[int]:
         """
         Estimate the number of observations (distinct days) for given bounding box and temporal interval,
         with a single (capped) item search request.
@@ -433,15 +435,16 @@ class StacSizeEstimator:
             return None
         page_size = len(probe.features)
         # Observations are counted as distinct days (e.g. multiple tiles of the same pass are one observation),
-        # ignoring items with a datetime outside the requested interval (end exclusive, per openEO semantics).
+        # The metadata extent is inclusive; the original load filter can have a separate exclusive end.
         start, end = (_parse_datetime(d) for d in (datetime or (None, None)))
+        load_end = _parse_datetime(exclusive_end)
         if not any(map(_item_datetime, probe.features)):
             # No usable datetimes: fall back on number of items
             return probe.number_matched if probe.number_matched is not None else page_size
         in_interval = [
             d
             for d in map(_item_datetime, probe.features)
-            if d and (start is None or start <= d) and (end is None or d < end)
+            if d and (start is None or start <= d) and (end is None or d <= end) and (load_end is None or d < load_end)
         ]
         days = {d.date() for d in in_interval}
         if page_size >= self.limit and len(days) >= 2 and start:
@@ -490,7 +493,7 @@ def _bbox_from_spatial_extent(spatial_extent: Any) -> Optional[BBoxDict]:
 
 
 def with_estimated_dimension_sizes(
-    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None
+    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None, temporal_extent: Any = None
 ) -> CubeMetadata:
     """
     Get cube metadata where the spatial and temporal dimensions (that do not have a size yet)
@@ -500,9 +503,12 @@ def with_estimated_dimension_sizes(
     :param spatial_extent: (optional) spatial extent the cube was loaded with,
         as fallback when the extents of the spatial dimensions are not concrete
         (e.g. when they could not be filtered client-side because of a different CRS).
+    :param temporal_extent: (optional) original load filter, with an exclusive end.
     """
     try:
-        return _with_estimated_dimension_sizes(metadata, estimator, spatial_extent=spatial_extent)
+        return _with_estimated_dimension_sizes(
+            metadata, estimator, spatial_extent=spatial_extent, temporal_extent=temporal_extent
+        )
     except Exception as e:
         # Best-effort: never break `load_collection`/`load_stac` itself
         _log.debug(f"Size estimation: failed to set up size estimates: {e!r}", exc_info=True)
@@ -510,7 +516,7 @@ def with_estimated_dimension_sizes(
 
 
 def _with_estimated_dimension_sizes(
-    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None
+    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None, temporal_extent: Any = None
 ) -> CubeMetadata:
     if not metadata._dimensions:
         return metadata
@@ -519,11 +525,19 @@ def _with_estimated_dimension_sizes(
         x, y = metadata._spatial_dimensions
     t = metadata._temporal_dimension
 
-    bbox = (_concrete_bbox(x, y) if x and y else None) or _bbox_from_spatial_extent(spatial_extent)
+    spatial_empty = any(d is not None and isinstance(d.extent, _EmptyExtent) for d in (x, y))
+    bbox = (
+        None
+        if spatial_empty
+        else ((_concrete_bbox(x, y) if x and y else None) or _bbox_from_spatial_extent(spatial_extent))
+    )
     step_grid = _grid_from_steps(x, y) if x and y else None
     datetime = None
     if t and isinstance(t.extent, (list, tuple)) and len(t.extent) == 2:
         datetime = tuple(t.extent)
+    exclusive_end = (
+        temporal_extent[1] if isinstance(temporal_extent, (list, tuple)) and len(temporal_extent) == 2 else None
+    )
 
     @functools.lru_cache(maxsize=None)
     def spatial_sizes() -> Tuple[Optional[int], Optional[int]]:
@@ -531,6 +545,8 @@ def _with_estimated_dimension_sizes(
         return sizes or (None, None)
 
     sizes: Dict[int, Any] = {id(d): 0 for d in [x, y, t] if d is not None and isinstance(d.extent, _EmptyExtent)}
+    if spatial_empty and t is not None:
+        sizes[id(t)] = 0
     if bbox:
         if x is not None:
             sizes.setdefault(id(x), _EstimatedSize(lambda: spatial_sizes()[0]))
@@ -538,7 +554,12 @@ def _with_estimated_dimension_sizes(
             sizes.setdefault(id(y), _EstimatedSize(lambda: spatial_sizes()[1]))
         if t is not None and datetime is not None:
             sizes.setdefault(
-                id(t), _EstimatedSize(lambda: estimator.estimate_temporal_dimension_size(bbox=bbox, datetime=datetime))
+                id(t),
+                _EstimatedSize(
+                    lambda: estimator.estimate_temporal_dimension_size(
+                        bbox=bbox, datetime=datetime, exclusive_end=exclusive_end
+                    )
+                ),
             )
 
     dimensions = [

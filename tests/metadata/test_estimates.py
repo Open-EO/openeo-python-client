@@ -227,7 +227,7 @@ class TestStacSizeEstimator:
             json={"numberMatched": 162, "features": [{"properties": {"datetime": d}} for d in datetimes]},
         )
         size = StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(
-            bbox=bbox(), datetime=("2015-06-15", "2015-09-03")
+            bbox=bbox(), datetime=("2015-06-15", "2015-09-03"), exclusive_end="2015-09-03"
         )
         # 12 distinct days (in interval) in page, with 11 gaps of 1 day: daily over 80 days
         assert size == 80
@@ -403,6 +403,31 @@ class TestWithEstimatedDimensionSizes:
         assert [getattr(d, "size", None) for d in estimated._dimensions] == [None] * 4
         assert stac.call_count == 0
 
+    @pytest.mark.parametrize("axis", ["x", "y"])
+    def test_empty_spatial_intersection(self, stac, axis):
+        requested = bbox(
+            west=10 if axis == "x" else 5,
+            east=11 if axis == "x" else 5.1,
+            south=55 if axis == "y" else 51,
+            north=56 if axis == "y" else 51.1,
+        )
+        metadata = _metadata().filter_bbox(requested)
+        estimated = with_estimated_dimension_sizes(
+            metadata, StacSizeEstimator(COLLECTION_URL), spatial_extent=requested
+        )
+        assert next(d for d in estimated.spatial_dimensions if d.name == axis).size == 0
+        assert estimated.temporal_dimension.size == 0
+        assert stac.call_count == 0
+
+    def test_non_concrete_spatial_extent_uses_requested_bbox(self, stac):
+        metadata = _metadata()
+        metadata = metadata._clone_and_update(
+            dimensions=[SpatialDimension(name="x", extent=[None, None]), *metadata._dimensions[1:]]
+        )
+        estimated = with_estimated_dimension_sizes(metadata, StacSizeEstimator(COLLECTION_URL), spatial_extent=bbox())
+        assert estimated.temporal_dimension.size.value == 1
+        assert stac.last_request.json()["bbox"] == [5, 51, 5.1, 51.1]
+
     def test_exact_size_is_kept(self, stac):
         metadata = _metadata()
         metadata = metadata._clone_and_update(
@@ -456,6 +481,42 @@ class TestAcceptanceCases:
         )
         requests_mock.get(f"{ROOT_URL}/collections/{stac_collection['id']}", json=stac_collection)
         return requests_mock.post(SEARCH_URL, json={"type": "FeatureCollection", "features": features})
+
+    @pytest.mark.parametrize("loader", ["load_collection", "load_stac"])
+    @pytest.mark.parametrize(
+        ["collection_extent", "load_extent", "observations", "expected"],
+        [
+            (["2026-03-01", "2026-04-01"], ["2026-04-01", "2026-05-01"], ["2026-04-01"], 1),
+            (["2026-03-01", "2026-04-01"], None, ["2026-04-01"], 1),
+            (["2026-03-01", "2026-04-01"], ["2026-03-01", "2026-04-01"], ["2026-04-01"], 0),
+            (["2026-03-01", "2026-04-01"], ["2026-03-01", "2026-05-01"], ["2026-04-01"], 1),
+        ],
+    )
+    def test_temporal_load_endpoints(
+        self, requests_mock, stac_root, loader, collection_extent, load_extent, observations, expected
+    ):
+        dimensions = {
+            "x": {"type": "spatial", "axis": "x", "extent": [0, 10], "reference_system": 4326},
+            "y": {"type": "spatial", "axis": "y", "extent": [50, 60], "reference_system": 4326},
+            "t": {"type": "temporal", "extent": collection_extent},
+        }
+        search = self._setup(
+            requests_mock,
+            cid="S2",
+            stac_collection=COLLECTION,
+            features=[item(datetime=f"{d}T00:00:00Z") for d in observations],
+            dimensions=dimensions,
+            bands=["B02"],
+        )
+        con = openeo.connect(self.OPENEO_URL)
+        if loader == "load_collection":
+            cube = con.load_collection("S2", spatial_extent=self.SPATIAL_EXTENT, temporal_extent=load_extent)
+        else:
+            metadata = _metadata(temporal=collection_extent)
+            with mock.patch("openeo.rest.datacube.metadata_from_stac", return_value=metadata):
+                cube = con.load_stac(COLLECTION_URL, temporal_extent=load_extent)
+        assert cube.metadata.temporal_dimension.size.value == expected
+        assert search.call_count == 1
 
     def test_sentinel2(self, requests_mock, stac_root):
         """Native UTM grid from the items; tiles of the same pass and multiple passes per day count as one."""

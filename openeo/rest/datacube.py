@@ -301,6 +301,7 @@ class DataCube(_ProcessGraphAbstraction):
                 metadata=metadata,
                 estimator=StacSizeEstimator(collection_url=stac_url),
                 spatial_extent=spatial_extent,
+                temporal_extent=temporal_extent,
             )
 
         if isinstance(collection_id, str) and connection:
@@ -555,6 +556,7 @@ class DataCube(_ProcessGraphAbstraction):
                 metadata=metadata,
                 estimator=StacSizeEstimator(collection_url=url),
                 spatial_extent=spatial_extent,
+                temporal_extent=temporal_extent,
             )
 
         return cls(graph=graph, connection=connection, metadata=metadata)
