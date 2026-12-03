@@ -377,7 +377,7 @@ class BatchJob:
             # TODO: render logs jupyter-aware in a notebook context?
             if show_error_logs:
                 print(f"Your batch job {self.job_id!r} failed. Error logs:")
-                print(self.logs(level=logging.ERROR, audience="developer"))
+                print(self.logs(level=logging.ERROR, audience="user"))
                 print(
                     f"Full logs can be inspected in an openEO (web) editor or with "
                     f"`connection.job({self.job_id!r}).logs()`."

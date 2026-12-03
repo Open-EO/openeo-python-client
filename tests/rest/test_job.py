@@ -204,7 +204,7 @@ def test_execute_batch_show_error_logs(con100, requests_mock, show_error_logs):
             "Full logs can be inspected in an openEO (web) editor or with "
             "`connection.job('f00ba5').logs()`.",
         ]
-        assert requests_mock.last_request.qs["audience"] == ["developer"]
+        assert requests_mock.last_request.qs["audience"] == ["user"]
     assert stdout == expected
 
 
