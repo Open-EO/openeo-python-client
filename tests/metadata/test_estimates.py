@@ -356,7 +356,7 @@ class TestWithEstimatedDimensionSizes:
 
     def test_setup_failure(self, stac):
         metadata = _metadata()
-        with mock.patch("openeo.metadata._estimates._concrete_bbox", side_effect=RuntimeError("nope")):
+        with mock.patch("openeo.metadata._estimates._bbox_from_dimension_extents", side_effect=RuntimeError("nope")):
             assert with_estimated_dimension_sizes(metadata, StacSizeEstimator(COLLECTION_URL)) is metadata
 
     @pytest.mark.parametrize(

@@ -960,6 +960,7 @@ class DataCube(_ProcessGraphAbstraction):
         # The resampled cube gets the temporal labels of the target cube
         target_dimension = None
         if isinstance(target, DataCube) and target.metadata:
+            # TODO: better unification of getting a (temporal) dimension by type and or name
             if dimension:
                 target_dimension = target.metadata._get_dimension(name=dimension)
             elif target.metadata.has_temporal_dimension():

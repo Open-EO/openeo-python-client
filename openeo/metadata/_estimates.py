@@ -464,7 +464,7 @@ class StacSizeEstimator:
         return len(days)
 
 
-def _concrete_bbox(x: SpatialDimension, y: SpatialDimension) -> Optional[BBoxDict]:
+def _bbox_from_dimension_extents(x: SpatialDimension, y: SpatialDimension) -> Optional[BBoxDict]:
     """Bounding box of the spatial dimensions, if their extents are concrete (and in the same CRS)."""
     if normalize_crs_or_passthrough(x.crs) != normalize_crs_or_passthrough(y.crs):
         return None
@@ -529,7 +529,7 @@ def _with_estimated_dimension_sizes(
     bbox = (
         None
         if spatial_empty
-        else ((_concrete_bbox(x, y) if x and y else None) or _bbox_from_spatial_extent(spatial_extent))
+        else ((_bbox_from_dimension_extents(x, y) if x and y else None) or _bbox_from_spatial_extent(spatial_extent))
     )
     step_grid = _grid_from_steps(x, y) if x and y else None
     datetime = None
