@@ -33,6 +33,7 @@ from openeo.metadata import (
     SpatialDimensionsXY,
     _EstimatedSize,
 )
+from openeo.metadata._crs import Bounds, reproject_bounds
 from openeo.metadata._extents import _EmptyExtent
 from openeo.util import BBoxDict, normalize_crs_or_passthrough, pyproj
 
@@ -61,7 +62,6 @@ DEFAULT_TIME_BUDGET = 5.0
 # as commonly used to express the resolution of lon/lat grids as STAC `gsd` (meters).
 _METERS_PER_DEGREE = 111_320.0
 
-Bounds = Tuple[float, float, float, float]
 Interval = Tuple[Optional[str], Optional[str]]
 
 
@@ -195,19 +195,17 @@ def _bbox_to_wgs84(bbox: BBoxDict) -> Optional[Bounds]:
     crs = bbox.get("crs", 4326)
     if normalize_crs_or_passthrough(crs) == 4326:
         return bbox["west"], bbox["south"], bbox["east"], bbox["north"]
-    if pyproj is None:
+    parts = [reproject_bounds(p, source_crs=crs, target_crs=4326) for p in _bounds_parts(bbox)]
+    if None in parts:
         return None
-    transformer = pyproj.Transformer.from_crs(crs, 4326, always_xy=True)
-    parts = [transformer.transform_bounds(*p) for p in _bounds_parts(bbox)]
     return min(p[0] for p in parts), min(p[1] for p in parts), max(p[2] for p in parts), max(p[3] for p in parts)
 
 
 def _spatial_pixel_counts(bbox: BBoxDict, grid: _SpatialGrid) -> Optional[Tuple[int, int]]:
     """Number of pixels along x and y of given bounding box on given grid (in the native CRS of the grid)."""
-    if pyproj is None:
+    bounds = [reproject_bounds(p, source_crs=bbox.get("crs", 4326), target_crs=grid.crs) for p in _bounds_parts(bbox)]
+    if None in bounds:
         return None
-    transformer = pyproj.Transformer.from_crs(bbox.get("crs", 4326), grid.crs, always_xy=True)
-    bounds = [transformer.transform_bounds(*p) for p in _bounds_parts(bbox)]
     if grid.origin:
         # Count pixels of the actual pixel grid that intersect with the bounding box
         (x0, y0), rx, ry = grid.origin, grid.x_resolution, grid.y_resolution
