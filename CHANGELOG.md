@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `BatchJob.logs()` now requests log `audience="user"` by default instead of `"all"`, as back-ends only support the audiences `"user"` and `"developer"`. The error logs shown by `execute_batch`/`start_and_wait` also request `audience="user"` instead of `"all"`.
-
 ### Removed
+
+- `BatchJob.logs()`: remove the `audience` parameter introduced in 0.55.0. The client no longer requests a log audience (0.55.0 requested `"all"`, which some back-ends reject), so job logs, including the error logs shown by `execute_batch`/`start_and_wait`, are always the user (non-developer) logs.
 
 ### Fixed
 
