@@ -954,6 +954,8 @@ class DataCube(_ProcessGraphAbstraction):
         other: Optional[Union[int, float, Parameter]] = None,
         reverse: Optional[bool] = None,
         extra_arguments: Optional[dict] = None,
+        left_arg_name: str = "x",
+        right_arg_name: str = "y",
     ) -> DataCube:
         """
         Apply a unary or binary operator/process,
@@ -975,12 +977,12 @@ class DataCube(_ProcessGraphAbstraction):
             x = {"from_parameter": "x"}
             context = None
         # Build args for child callback.
-        args = {"x": x, **(extra_arguments or {})}
+        args = {left_arg_name: x, **(extra_arguments or {})}
         if other is not None:
             # Binary operator mode
-            args["y"] = other
+            args[right_arg_name] = other
             if reverse:
-                args["x"], args["y"] = args["y"], args["x"]
+                args[left_arg_name], args[right_arg_name] = args[right_arg_name], args[left_arg_name]
         child_pg = PGNode(process_id=operator, arguments=args)
         return self.process_with_node(
             PGNode(
@@ -1128,6 +1130,10 @@ class DataCube(_ProcessGraphAbstraction):
         return self._power(other, reverse=False)
 
     def _power(self, other, reverse=False):
+        if not self._in_bandmath_mode() and isinstance(other, (int, float, Parameter)):
+            return self._apply_operator(
+                operator="power", other=other, reverse=reverse, left_arg_name="base", right_arg_name="p"
+            )
         node = self._get_bandmath_node()
         x = node.reducer_process_graph()
         y = other
