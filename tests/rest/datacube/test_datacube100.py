@@ -26,6 +26,13 @@ from openeo.api.process import Parameter
 from openeo.internal.graph_building import PGNode
 from openeo.internal.process_graph_visitor import ProcessGraphVisitException
 from openeo.internal.warnings import UserDeprecationWarning
+from openeo.metadata import (
+    Band,
+    BandDimension,
+    CubeMetadata,
+    SpatialDimension,
+    TemporalDimension,
+)
 from openeo.processes import ProcessBuilder
 from openeo.rest import OpenEoClientException
 from openeo.rest.connection import Connection
@@ -4613,3 +4620,46 @@ def test_aggregate_spatial_and_merge_again(con100):
     )
     merged = cube.merge_cubes(rasterized)
     assert merged.metadata.band_names == ["B02", "B03", "B02-mean", "B03-mean"]
+
+
+def test_dimension_sizes_dropped_by_temporal_aggregation(con100):
+    metadata = CubeMetadata(dimensions=[TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=12)])
+    cube = DataCube(PGNode("load_collection", id="S2"), connection=con100, metadata=metadata)
+    assert cube.rename_dimension("t", "time").metadata.temporal_dimension.size == 12
+    assert cube.aggregate_temporal_period("month", reducer="mean").metadata.temporal_dimension.size is None
+
+
+def test_dimension_sizes_invalidation(con100):
+    metadata = CubeMetadata(
+        dimensions=[
+            SpatialDimension(name="x", extent=[0, 10], size=100),
+            SpatialDimension(name="y", extent=[0, 10], size=200),
+            TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=12),
+            BandDimension(name="bands", bands=[Band("B02")]),
+        ]
+    )
+    cube = DataCube(PGNode("load_collection", id="S2"), connection=con100, metadata=metadata)
+
+    def sizes(c: DataCube) -> list:
+        return [getattr(d, "size", None) for d in c.metadata._dimensions]
+
+    assert sizes(cube.apply_dimension("mean", dimension="t")) == [100, 200, None, None]
+    intervals = [["2024-01-01", "2024-01-10"], ["2024-01-10", "2024-01-20"]]
+    assert sizes(cube.aggregate_temporal(intervals, reducer="mean")) == [100, 200, 2, None]
+
+    other = DataCube(
+        PGNode("load_collection", id="S1"),
+        connection=con100,
+        metadata=CubeMetadata(
+            dimensions=[
+                SpatialDimension(name="x", extent=[0, 10], size=300),
+                SpatialDimension(name="y", extent=[0, 10], size=200),
+                TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=5),
+                BandDimension(name="bands", bands=[Band("VV")]),
+            ]
+        ),
+    )
+    assert sizes(cube.resample_cube_temporal(other)) == [100, 200, 5, None]
+    monthly = cube.aggregate_temporal_period("month", reducer="mean")
+    assert sizes(cube.resample_cube_temporal(monthly)) == [100, 200, None, None]
+    assert sizes(cube.merge_cubes(other)) == [None, None, None, None]

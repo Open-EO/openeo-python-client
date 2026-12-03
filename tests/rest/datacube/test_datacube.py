@@ -536,7 +536,7 @@ class TestDataCube:
                     .*<tbody>
                         .*<tr><td.*?>x</td><td.*?>spatial</td>.*</tr>
                         .*<tr><td.*?>y</td><td.*?>spatial</td>.*</tr>
-                        .*<tr><td.*?>t</td><td.*?>temporal</td><td.*?>\?</td><td.*?>extent:.*2026-09-01.*2026-09-20.*</tr>
+                        .*<tr><td.*?>t</td><td.*?>temporal</td><td.*?><abbr\ title="Unknown\ size">\?</abbr></td><td.*?>extent:.*2026-09-01.*2026-09-20.*</tr>
                         .*<tr><td.*?>bands</td><td.*?>bands</td><td.*?>2</td><td.*?>bands:\sB03,\sB04</td></tr>
                .*</details>
                .*<details><summary>Process\ Graph</summary>
