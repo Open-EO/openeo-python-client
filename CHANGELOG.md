@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `openeo.testing.results`: compare GeoJSON assets (e.g. vector cube results) in `assert_job_results_allclose`, with tolerance on numeric values ([#862](https://github.com/Open-EO/openeo-python-client/issues/862))
+
 ### Changed
 
 - `BatchJob.logs()` now requests log `audience="user"` by default instead of `"all"`, as back-ends only support the audiences `"user"` and `"developer"`. The error logs shown by `execute_batch`/`start_and_wait` also request `audience="user"` instead of `"all"`.
