@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `Connection.unroll_process_graph()` to recursively inline user-defined and remote process definitions. ([#749](https://github.com/Open-EO/openeo-python-client/issues/749))
+
 ### Changed
 
 - `BatchJob.logs()` now requests log `audience="user"` by default instead of `"all"`, as back-ends only support the audiences `"user"` and `"developer"`. The error logs shown by `execute_batch`/`start_and_wait` also request `audience="user"` instead of `"all"`.
