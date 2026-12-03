@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 
+## [0.55.1] - 2026-12-03
+
+### Removed
+
+- `BatchJob.logs()`: remove the `audience` parameter introduced in 0.55.0. The client no longer requests a log audience (0.55.0 requested `"all"`, which some back-ends reject), so job logs, including the error logs shown by `execute_batch`/`start_and_wait`, are always the user (non-developer) logs.
+
+
 ## [0.55.0] - 2026-12-01
 
 ### Added

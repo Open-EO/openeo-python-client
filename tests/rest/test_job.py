@@ -204,7 +204,7 @@ def test_execute_batch_show_error_logs(con100, requests_mock, show_error_logs):
             "Full logs can be inspected in an openEO (web) editor or with "
             "`connection.job('f00ba5').logs()`.",
         ]
-        assert requests_mock.last_request.qs["audience"] == ["all"]
+        assert "audience" not in requests_mock.last_request.qs
     assert stdout == expected
 
 
@@ -580,20 +580,13 @@ def test_get_job_logs_level_handling_default(con100, requests_mock, log_generato
     ]
 
 
-@pytest.mark.parametrize(
-    ["kwargs", "expected_audience"],
-    [
-        ({}, ["all"]),
-        ({"audience": "user"}, ["user"]),
-        ({"audience": "developer"}, ["developer"]),
-        ({"audience": "all"}, ["all"]),
-        ({"audience": None}, None),
-    ],
-)
-def test_get_job_logs_audience(con100, requests_mock, kwargs, expected_audience):
+def test_get_job_logs_no_audience(con100, requests_mock):
     m = requests_mock.get(API_URL + "/jobs/f00ba5/logs", json={"logs": []})
-    con100.job("f00ba5").logs(**kwargs)
-    assert m.last_request.qs.get("audience") == expected_audience
+    con100.job("f00ba5").logs()
+    # Back-ends return the user (non-developer) logs by default.
+    assert "audience" not in m.last_request.qs
+    with pytest.raises(TypeError, match="audience"):
+        con100.job("f00ba5").logs(audience="developer")
 
 
 @pytest.mark.parametrize(
