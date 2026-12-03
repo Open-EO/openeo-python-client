@@ -15,6 +15,7 @@ import pytest
 from shapely.geometry import Point
 
 from openeo.extra.job_management import MultiBackendJobManager
+from openeo.extra.job_management._thread_worker import _TaskResult
 from openeo.extra.job_management.stac_job_db import STACAPIJobDatabase
 from openeo.rest._testing import DummyBackend
 
@@ -211,6 +212,52 @@ class TestSTACAPIJobDatabase:
         assert job_db_exists.has_geometry == False
 
     @pytest.mark.parametrize(
+        ("df", "duplicate_ids"),
+        [
+            (pd.DataFrame({"item_id": ["a", "b", "a"], "x": [1, 2, 3]}), ["a"]),
+            (pd.DataFrame({"x": [1, 2, 3]}, index=[0, 1, 0]), ["0"]),
+        ],
+    )
+    def test_initialize_from_df_duplicate_item_ids(
+        self, requests_mock, job_db_not_exists, df, duplicate_ids
+    ):
+        bulk_mock = requests_mock.post(re.compile(r"http://fake-stac-api/collections.*"), json={})
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Duplicate item_id\(s\) in dataframe: {re.escape(str(duplicate_ids))}",
+        ):
+            job_db_not_exists.initialize_from_df(df)
+
+        assert not bulk_mock.called
+
+    def test_initialize_from_df_existing_append_colliding_item_ids(self, requests_mock):
+        stac_api_url = "http://stacapi.test"
+        dummy_stac_api = DummyStacApi(root_url=stac_api_url, requests_mock=requests_mock)
+        for item_id in ["0", "1"]:
+            dummy_stac_api.predefine_item(
+                collection_id="collection-123",
+                item=_pystac_item(
+                    id=item_id,
+                    properties={"id": f"job-{item_id}", "status": "not_started"},
+                ),
+            )
+
+        original_items = dummy_stac_api.items["collection-123"].copy()
+        job_db = STACAPIJobDatabase(collection_id="collection-123", stac_root_url=stac_api_url)
+
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Can not append: item_id\(s\) already exist in job database: \['0', '1'\]. "
+                r"Set an explicit, unique 'item_id' column on the dataframe\."
+            ),
+        ):
+            job_db.initialize_from_df(pd.DataFrame({"x": [3, 4, 5]}), on_exists="append")
+
+        assert dummy_stac_api.items["collection-123"] == original_items
+
+    @pytest.mark.parametrize(
         ["df", "expected"],
         [
             (
@@ -404,6 +451,7 @@ class TestSTACAPIJobDatabase:
                     "status": ["not_started", "not_started"],
                     "datetime": ["2025-06-07T00:00:00Z", "2025-06-07T00:00:00Z"],
                 },
+                index=["item-123", "item-789"],
             ),
         )
         pdt.assert_frame_equal(
@@ -414,6 +462,7 @@ class TestSTACAPIJobDatabase:
                     "status": ["running"],
                     "datetime": ["2025-06-07T00:00:00Z"],
                 },
+                index=["item-456"],
             ),
         )
 
@@ -449,6 +498,35 @@ class TestSTACAPIJobDatabase:
         )
 
         job_db_exists.persist(bulk_dataframe)
+        assert post_bulk_items_mock.called
+
+    def test_persist_missing_values_as_null(self, requests_mock, job_db_exists):
+        # https://github.com/Open-EO/openeo-python-client/issues/983
+        df = pd.DataFrame(
+            data={
+                "item_id": ["item-0", "item-1"],
+                "datetime": ["2020-01-01", "2020-02-01"],
+                "costs": [1.5, float("nan")],
+                "duration": [float("inf"), 2.0],
+                "nested": [[1.0, float("nan")], {"a": float("-inf"), "b": "x"}],
+            },
+        )
+
+        def post_bulk_items(request, context):
+            items = request.json()["items"]
+            assert items["item-0"]["properties"]["costs"] == 1.5
+            assert items["item-1"]["properties"]["costs"] is None
+            assert items["item-0"]["properties"]["duration"] is None
+            assert items["item-1"]["properties"]["duration"] == 2.0
+            assert items["item-0"]["properties"]["nested"] == [1.0, None]
+            assert items["item-1"]["properties"]["nested"] == {"a": None, "b": "x"}
+            return {"status": "success"}
+
+        post_bulk_items_mock = requests_mock.post(
+            re.compile(r"http://fake-stac-api/collections/.*/bulk_items"), json=post_bulk_items
+        )
+
+        job_db_exists.persist(df)
         assert post_bulk_items_mock.called
 
     def test_persist_multiple_chunks(self, requests_mock, job_db_exists):
@@ -708,3 +786,41 @@ def test_run_jobs_basic(tmp_path, dummy_backend_foo, requests_mock, sleep_mock):
             ),
         }
     }
+
+
+
+def test_process_threadworker_updates_from_separate_queries(tmp_path, requests_mock):
+    """
+    Thread worker results for rows that were obtained from different job db queries
+    must update the right STAC items (#984).
+    """
+    stac_api_url = "http://stacapi.test"
+    dummy_stac_api = DummyStacApi(root_url=stac_api_url, requests_mock=requests_mock)
+    dummy_stac_api.predefine_item(
+        collection_id="collection-123",
+        item=_pystac_item(id="item-a", properties={"id": "job-a", "status": "queued_for_start"}),
+    )
+    dummy_stac_api.predefine_item(
+        collection_id="collection-123",
+        item=_pystac_item(id="item-b", properties={"id": "job-b", "status": "created"}),
+    )
+    job_db = STACAPIJobDatabase(collection_id="collection-123", stac_root_url=stac_api_url)
+
+    # Rows from separate queries, like start tasks launched in different job manager cycles
+    [idx_a] = job_db.get_by_status(["queued_for_start"]).index
+    [idx_b] = job_db.get_by_status(["created"]).index
+
+    worker_pool = MagicMock()
+    worker_pool.process_futures.return_value = (
+        [
+            _TaskResult(job_id="job-a", df_idx=idx_a, db_update={"status": "queued"}),
+            _TaskResult(job_id="job-b", df_idx=idx_b, db_update={"status": "start_failed"}),
+        ],
+        {},
+    )
+    job_manager = MultiBackendJobManager(root_dir=tmp_path)
+    job_manager._process_threadworker_updates(worker_pool=worker_pool, job_db=job_db, stats={})
+
+    items = dummy_stac_api.items["collection-123"]
+    assert items["item-a"]["properties"] == dirty_equals.IsPartialDict({"id": "job-a", "status": "queued"})
+    assert items["item-b"]["properties"] == dirty_equals.IsPartialDict({"id": "job-b", "status": "start_failed"})
