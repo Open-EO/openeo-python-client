@@ -212,6 +212,49 @@ class TestSTACAPIJobDatabase:
         assert job_db_exists.has_geometry == False
 
     @pytest.mark.parametrize(
+        ("df", "duplicate_ids"),
+        [
+            (pd.DataFrame({"item_id": ["a", "b", "a"], "x": [1, 2, 3]}), ["a"]),
+            (pd.DataFrame({"x": [1, 2, 3]}, index=[0, 1, 0    def test_initialize_from_df_duplicate_item_ids(
+        self, requests_mock, job_db_not_exists, df, duplicate_ids
+    ):
+        bulk_mock = requests_mock.post(re.compile(r"http://fake-stac-api/collections.*"), json={})
+
+        with pytest.raises(
+            ValueError,
+            match=rf"Duplicate item_id\(s\) in dataframe: {re.escape(str(duplicate_ids))}",
+        ):
+            job_db_not_exists.initialize_from_df(df)
+
+        assert not bulk_mock.called
+
+    def test_initialize_from_df_existing_append_colliding_item_ids(self, requests_mock):
+        stac_api_url = "http://stacapi.test"
+        dummy_stac_api = DummyStacApi(root_url=stac_api_url, requests_mock=requests_mock)
+        for item_id in ["0", "1"]:
+            dummy_stac_api.predefine_item(
+                collection_id="collection-123",
+                item=_pystac_item(
+                    id=item_id,
+                    properties={"id": f"job-{item_id}", "status": "not_started"},
+                ),
+            )
+
+        original_items = dummy_stac_api.items["collection-123"].copy()
+        job_db = STACAPIJobDatabase(collection_id="collection-123", stac_root_url=stac_api_url)
+
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"Can not append: item_id\(s\) already exist in job database: \['0', '1'\]. "
+                r"Set an explicit, unique 'item_id' column on the dataframe\."
+            ),
+        ):
+            job_db.initialize_from_df(pd.DataFrame({"x": [3, 4, 5]}), on_exists="append")
+
+        assert dummy_stac_api.items["collection-123"] == original_items
+
+    @pytest.mark.parametrize(
         ["df", "expected"],
         [
             (
@@ -740,6 +783,7 @@ def test_run_jobs_basic(tmp_path, dummy_backend_foo, requests_mock, sleep_mock):
             ),
         }
     }
+
 
 
 def test_process_threadworker_updates_from_separate_queries(tmp_path, requests_mock):

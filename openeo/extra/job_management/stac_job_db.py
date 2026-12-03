@@ -106,6 +106,13 @@ class STACAPIJobDatabase(JobDatabaseInterface):
             elif on_exists == "append":
                 existing_df = self.get_by_status([])
                 df = self._normalize_df(df)
+                self._check_unique_item_ids(df)
+                collisions = df["item_id"][df["item_id"].isin(existing_df["item_id"])]
+                if not collisions.empty:
+                    raise ValueError(
+                        f"Can not append: item_id(s) already exist in job database: {collisions.tolist()[:10]}."
+                        " Set an explicit, unique 'item_id' column on the dataframe."
+                    )
                 df = pd.concat([existing_df, df], ignore_index=True).replace({np.nan: None})
                 self.persist(df)
                 return self
@@ -114,9 +121,19 @@ class STACAPIJobDatabase(JobDatabaseInterface):
                 raise ValueError(f"Invalid on_exists={on_exists!r}")
 
         df = self._normalize_df(df)
+        self._check_unique_item_ids(df)
         self.persist(df)
         # Return self to allow chaining with constructor.
         return self
+
+    @staticmethod
+    def _check_unique_item_ids(df: pd.DataFrame):
+        duplicates = df["item_id"][df["item_id"].duplicated()].unique()
+        if len(duplicates) > 0:
+            raise ValueError(
+                f"Duplicate item_id(s) in dataframe: {duplicates.tolist()[:10]}."
+                " Set an explicit, unique 'item_id' column (or a unique index) on the dataframe."
+            )
 
     def series_from(self, item: pystac.Item) -> pd.Series:
         """
