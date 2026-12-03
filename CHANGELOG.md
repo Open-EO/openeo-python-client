@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `openeo.testing.results`: compare large rasters (GeoTIFF and netCDF job results) block by block, reading files lazily, to avoid out-of-memory failures, as encountered in the APEx benchmarks ([#871](https://github.com/Open-EO/openeo-python-client/issues/871)).
+
 
 ## [0.55.0] - 2026-12-01
 
