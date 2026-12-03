@@ -4644,5 +4644,22 @@ def test_dimension_sizes_invalidation(con100):
         return [getattr(d, "size", None) for d in c.metadata._dimensions]
 
     assert sizes(cube.apply_dimension("mean", dimension="t")) == [100, 200, None, None]
-    assert sizes(cube.resample_cube_temporal(cube)) == [100, 200, None, None]
-    assert sizes(cube.merge_cubes(cube)) == [None, None, None, None]
+    intervals = [["2024-01-01", "2024-01-10"], ["2024-01-10", "2024-01-20"]]
+    assert sizes(cube.aggregate_temporal(intervals, reducer="mean")) == [100, 200, 2, None]
+
+    other = DataCube(
+        PGNode("load_collection", id="S1"),
+        connection=con100,
+        metadata=CubeMetadata(
+            dimensions=[
+                SpatialDimension(name="x", extent=[0, 10], size=300),
+                SpatialDimension(name="y", extent=[0, 10], size=200),
+                TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=5),
+                BandDimension(name="bands", bands=[Band("VV")]),
+            ]
+        ),
+    )
+    assert sizes(cube.resample_cube_temporal(other)) == [100, 200, 5, None]
+    monthly = cube.aggregate_temporal_period("month", reducer="mean")
+    assert sizes(cube.resample_cube_temporal(monthly)) == [100, 200, None, None]
+    assert sizes(cube.merge_cubes(other)) == [None, None, None, None]

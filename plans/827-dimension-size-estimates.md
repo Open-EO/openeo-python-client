@@ -220,10 +220,13 @@ and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
   Standardization of this link relation is proposed in [Open-EO/openeo-api#604](https://github.com/Open-EO/openeo-api/issues/604).
 - Staleness: no re-estimation. Operations that rebuild a dimension (`filter_*`, `resample_spatial`, ...)
   naturally lose the size; `rename*` keeps it. Operations that change labels but keep the dimension object
-  drop the affected size explicitly (`CubeMetadata._without_dimension_sizes(*names)`):
-  - `aggregate_temporal`, `aggregate_temporal_period`, `resample_cube_temporal`: temporal size;
-  - `apply_dimension`: size of the processed dimension;
-  - `merge_cubes`: spatial and temporal sizes;
+  override (or drop) the affected size explicitly, one dimension at a time
+  (`CubeMetadata._with_dimension_size(name=..., size=...)`):
+  - `aggregate_temporal`: temporal size set to the number of intervals (exact);
+  - `aggregate_temporal_period`: temporal size dropped;
+  - `resample_cube_temporal`: temporal size taken from the target cube;
+  - `apply_dimension`: size of the processed dimension dropped;
+  - `merge_cubes`: all sizes dropped (cubes may differ in extent);
   - `apply_neighborhood`: keeps the metadata (including sizes) as is (unchanged behavior).
 
   Known gaps (stale sizes): `filter_labels` (temporal/spatial), `aggregate_spatial_window` (spatial),
@@ -286,7 +289,7 @@ and `CLMS_ETA_GLOBAL_300M_10DAILY_V1` without temporal filter ~30 (vs 31).
   always request all `assets` in the probe `fields` (no more probe asset key selection).
 - Simpler temporal extrapolation: average gap between observation days in a full page
   (instead of item count based extrapolation with `numberMatched`), also covering long time windows.
-- `Dimension._clone_and_update` instead of `_with_size`; targeted `CubeMetadata._without_dimension_sizes(*names)`.
+- `Dimension._clone_and_update` instead of `_with_size`; targeted, single dimension `CubeMetadata._with_dimension_size(name=..., size=...)` (override or drop).
 - `CollectionMetadata.get_links(rel=...)` instead of `derived_from_stac_url()`.
 - Renames: `_Grid` to `_SpatialGrid`, `EstimatedSize` to `_EstimatedSize`.
 - Restricted `gsd` policy (see "GSD" above).

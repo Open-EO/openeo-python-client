@@ -531,19 +531,25 @@ class CubeMetadata:
             dimensions = self._dimensions
         return cls(dimensions=dimensions, **kwargs)
 
-    def _without_dimension_sizes(self, *names: str) -> CubeMetadata:
+    def _get_dimension(self, name: str) -> Optional[Dimension]:
+        """Get dimension by name (``None`` if there is no such dimension)."""
+        for d in self._dimensions or []:
+            if d.name == name:
+                return d
+        return None
+
+    def _with_dimension_size(self, *, name: str, size: Union[int, _EstimatedSize, None]) -> CubeMetadata:
         """
-        Create a new instance where the given dimensions have no (estimated) size anymore,
-        e.g. for processes that change the labels of these dimensions in a way that invalidates their size.
-        Unknown dimension names (or dimensions without size) are ignored.
+        Create a new instance where the given dimension has the given (exact or estimated) size,
+        or no size at all with ``size=None``
+        (e.g. for processes that change the labels of that dimension in a way that invalidates its size).
+        Unknown dimension names (or dimensions that don't support a size) are ignored.
         """
-        if not any(d.name in names and getattr(d, "size", None) is not None for d in self._dimensions or []):
+        dimension = self._get_dimension(name)
+        if not hasattr(dimension, "size") or dimension.size == size:
             return self
         return self._clone_and_update(
-            dimensions=[
-                d._clone_and_update(size=None) if d.name in names and getattr(d, "size", None) is not None else d
-                for d in self._dimensions
-            ]
+            dimensions=[d._clone_and_update(size=size) if d is dimension else d for d in self._dimensions]
         )
 
     def dimension_names(self) -> Union[List[str], None]:

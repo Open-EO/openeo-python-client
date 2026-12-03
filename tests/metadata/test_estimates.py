@@ -417,9 +417,18 @@ class TestWithEstimatedDimensionSizes:
         assert metadata.filter_temporal(["2024-01-01", "2024-01-05"]).temporal_dimension.size is None
         assert metadata.filter_bbox(dict(west=5, east=5.05, south=51, north=51.05)).spatial_dimensions[0].size is None
         assert metadata.resample_spatial(resolution=10).spatial_dimensions[0].size is None
-        without_t = metadata._without_dimension_sizes("t", "nope")
+
+    def test_with_dimension_size(self, stac):
+        metadata = with_estimated_dimension_sizes(_metadata(), StacSizeEstimator(COLLECTION_URL))
+        x_size = metadata.spatial_dimensions[0].size
+        without_t = metadata._with_dimension_size(name="t", size=None)
         assert without_t.temporal_dimension.size is None
-        assert without_t.spatial_dimensions[0].size is not None
+        assert without_t.spatial_dimensions[0].size is x_size
+        assert metadata._with_dimension_size(name="t", size=5).temporal_dimension.size == 5
+        assert metadata._with_dimension_size(name="nope", size=5) is metadata
+        assert metadata._with_dimension_size(name="bands", size=5) is metadata
+        assert metadata._get_dimension("x") is metadata.spatial_dimensions[0]
+        assert metadata._get_dimension("nope") is None
 
 
 class TestAcceptanceCases:

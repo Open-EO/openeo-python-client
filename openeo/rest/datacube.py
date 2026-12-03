@@ -49,6 +49,7 @@ from openeo.internal.warnings import UserDeprecationWarning, deprecated, legacy_
 from openeo.metadata import (
     Band,
     CubeMetadata,
+    _EstimatedSize,
     metadata_from_stac,
 )
 from openeo.metadata._estimates import StacSizeEstimator, with_estimated_dimension_sizes
@@ -128,16 +129,19 @@ class DataCube(_ProcessGraphAbstraction):
 
         return html
 
-    def _metadata_without_temporal_size(self, dimension: Optional[str] = None) -> Optional[CubeMetadata]:
+    def _metadata_with_temporal_size(
+        self, size: Union[int, _EstimatedSize, None], dimension: Optional[str] = None
+    ) -> Optional[CubeMetadata]:
         """
-        Metadata of this cube, without the size of the (given or else the) temporal dimension
-        (for operations that change the temporal labels, invalidating such a size).
+        Metadata of this cube, with given size (or no size with ``size=None``)
+        for the (given or else the) temporal dimension
+        (for operations that change the temporal labels).
         """
         if not self.metadata:
             return None
         if dimension is None and self.metadata.has_temporal_dimension():
             dimension = self.metadata.temporal_dimension.name
-        return self.metadata._without_dimension_sizes(dimension) if dimension else self.metadata
+        return self.metadata._with_dimension_size(name=dimension, size=size) if dimension else self.metadata
 
     def process(
         self,
@@ -944,10 +948,17 @@ class DataCube(_ProcessGraphAbstraction):
 
         .. versionadded:: 0.10.0
         """
+        # The resampled cube gets the temporal labels of the target cube
+        target_dimension = None
+        if isinstance(target, DataCube) and target.metadata:
+            if dimension:
+                target_dimension = target.metadata._get_dimension(dimension)
+            elif target.metadata.has_temporal_dimension():
+                target_dimension = target.metadata.temporal_dimension
         return self.process(
             "resample_cube_temporal",
             dict_no_none({"data": self, "target": target, "dimension": dimension, "valid_within": valid_within}),
-            metadata=self._metadata_without_temporal_size(dimension),
+            metadata=self._metadata_with_temporal_size(getattr(target_dimension, "size", None), dimension),
         )
 
     def _operator_binary(self, operator: str, other: Union[DataCube, int, float, Parameter], reverse=False) -> DataCube:
@@ -1516,7 +1527,7 @@ class DataCube(_ProcessGraphAbstraction):
         }
 
         # The callback can change the number of labels along the dimension
-        metadata = self.metadata._without_dimension_sizes(dimension) if self.metadata else None
+        metadata = self.metadata._with_dimension_size(name=dimension, size=None) if self.metadata else None
         if target_dimension is not None:
             arguments["target_dimension"] = target_dimension
             metadata = self.metadata.reduce_dimension(dimension_name=dimension) if self.metadata else None
@@ -1996,7 +2007,10 @@ class DataCube(_ProcessGraphAbstraction):
                 reducer=build_child_callback(reducer, parent_parameters=["data"]),
                 context=context,
             ),
-            metadata=self._metadata_without_temporal_size(dimension),
+            # One label per interval
+            metadata=self._metadata_with_temporal_size(
+                len(intervals) if isinstance(intervals, (list, tuple)) else None, dimension
+            ),
         )
 
     @openeo_process
@@ -2044,7 +2058,7 @@ class DataCube(_ProcessGraphAbstraction):
                 reducer=build_child_callback(reducer, parent_parameters=["data"]),
                 context=context,
             ),
-            metadata=self._metadata_without_temporal_size(dimension),
+            metadata=self._metadata_with_temporal_size(None, dimension),
         )
 
     @openeo_process
@@ -2268,7 +2282,9 @@ class DataCube(_ProcessGraphAbstraction):
         ):
             # Minimal client side metadata merging
             # The cubes may differ in (spatial/temporal) extent: drop the dimension sizes
-            merged_metadata = self.metadata._without_dimension_sizes(*self.metadata.dimension_names())
+            merged_metadata = self.metadata
+            for name in self.metadata.dimension_names():
+                merged_metadata = merged_metadata._with_dimension_size(name=name, size=None)
             for b in other.metadata.band_dimension.bands:
                 if b not in merged_metadata.bands:
                     merged_metadata = merged_metadata.append_band(b)
