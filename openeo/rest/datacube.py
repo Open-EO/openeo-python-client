@@ -130,13 +130,14 @@ class DataCube(_ProcessGraphAbstraction):
         return html
 
     def _metadata_with_temporal_size(
-        self, size: Union[int, _EstimatedSize, None], dimension: Optional[str] = None
+        self, *, size: Union[int, _EstimatedSize, None], dimension: Optional[str] = None
     ) -> Optional[CubeMetadata]:
         """
         Metadata of this cube, with given size (or no size with ``size=None``)
         for the (given or else the) temporal dimension
         (for operations that change the temporal labels).
         """
+        # TODO move this logic to CubeMetadata (decouple from DataCube)
         if not self.metadata:
             return None
         if dimension is None and self.metadata.has_temporal_dimension():
@@ -297,7 +298,9 @@ class DataCube(_ProcessGraphAbstraction):
 
         if metadata and stac_url:
             metadata = with_estimated_dimension_sizes(
-                metadata, StacSizeEstimator(stac_url), spatial_extent=spatial_extent
+                metadata=metadata,
+                estimator=StacSizeEstimator(collection_url=stac_url),
+                spatial_extent=spatial_extent,
             )
 
         if isinstance(collection_id, str) and connection:
@@ -548,7 +551,11 @@ class DataCube(_ProcessGraphAbstraction):
         if metadata and temporal_extent:
             metadata = metadata.filter_temporal(extent=temporal_extent)
         if metadata and url.startswith(("http://", "https://")):
-            metadata = with_estimated_dimension_sizes(metadata, StacSizeEstimator(url), spatial_extent=spatial_extent)
+            metadata = with_estimated_dimension_sizes(
+                metadata=metadata,
+                estimator=StacSizeEstimator(collection_url=url),
+                spatial_extent=spatial_extent,
+            )
 
         return cls(graph=graph, connection=connection, metadata=metadata)
 
@@ -952,13 +959,15 @@ class DataCube(_ProcessGraphAbstraction):
         target_dimension = None
         if isinstance(target, DataCube) and target.metadata:
             if dimension:
-                target_dimension = target.metadata._get_dimension(dimension)
+                target_dimension = target.metadata._get_dimension(name=dimension)
             elif target.metadata.has_temporal_dimension():
                 target_dimension = target.metadata.temporal_dimension
         return self.process(
             "resample_cube_temporal",
             dict_no_none({"data": self, "target": target, "dimension": dimension, "valid_within": valid_within}),
-            metadata=self._metadata_with_temporal_size(getattr(target_dimension, "size", None), dimension),
+            metadata=self._metadata_with_temporal_size(
+                size=getattr(target_dimension, "size", None), dimension=dimension
+            ),
         )
 
     def _operator_binary(self, operator: str, other: Union[DataCube, int, float, Parameter], reverse=False) -> DataCube:
@@ -2009,7 +2018,7 @@ class DataCube(_ProcessGraphAbstraction):
             ),
             # One label per interval
             metadata=self._metadata_with_temporal_size(
-                len(intervals) if isinstance(intervals, (list, tuple)) else None, dimension
+                size=len(intervals) if isinstance(intervals, (list, tuple)) else None, dimension=dimension
             ),
         )
 
@@ -2058,7 +2067,7 @@ class DataCube(_ProcessGraphAbstraction):
                 reducer=build_child_callback(reducer, parent_parameters=["data"]),
                 context=context,
             ),
-            metadata=self._metadata_with_temporal_size(None, dimension),
+            metadata=self._metadata_with_temporal_size(size=None, dimension=dimension),
         )
 
     @openeo_process

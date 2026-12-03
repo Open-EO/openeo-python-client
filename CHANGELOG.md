@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Jupyter rendering of cube metadata now shows approximate sizes (`≈`, with explanatory tooltip) of the temporal dimension (number of observations) and spatial dimensions (number of pixels), estimated from STAC collection metadata (`item_assets`, `summaries`) and a small, time-limited (2s) STAC API item search (aligned to the native pixel grid of the items, counting distinct observation days). Works for `load_stac` and for `load_collection` (through the `derived_from` link of the collection). ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Jupyter rendering of cube metadata now shows estimated sizes (`≈`) of the spatial and temporal dimensions, based on STAC metadata and a quick STAC API search (`load_stac`, and `load_collection` with a `derived_from` link). This is an initial, best-effort implementation: estimates may deviate or be missing. ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
 
 ### Changed
 
