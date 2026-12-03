@@ -237,9 +237,8 @@ class TestDataCube:
                 },
                 {"west": 3, "south": 51, "east": 3.5, "north": 51.3, "crs": 4326},
                 {
-                    # TODO: handle spatial extent intersection with reprojection
-                    "x": {"extent": dirty_equals.IsInstance(_NonConcreteExtent), "crs": 32631},
-                    "y": {"extent": dirty_equals.IsInstance(_NonConcreteExtent), "crs": 32631},
+                    "x": {"extent": pytest.approx((500_000, 535_085), abs=1), "crs": 32631},
+                    "y": {"extent": pytest.approx((5_649_825, 5_683_306), abs=1), "crs": 32631},
                 },
             ),
             (
@@ -402,9 +401,8 @@ class TestDataCube:
                 },
                 {"west": 3, "south": 51, "east": 3.5, "north": 51.3, "crs": 4326},
                 {
-                    # TODO: handle spatial extent intersection with reprojection
-                    "x": {"extent": dirty_equals.IsInstance(_NonConcreteExtent), "crs": 32631},
-                    "y": {"extent": dirty_equals.IsInstance(_NonConcreteExtent), "crs": 32631},
+                    "x": {"extent": pytest.approx((500_000, 535_085), abs=1), "crs": 32631},
+                    "y": {"extent": pytest.approx((5_649_825, 5_683_306), abs=1), "crs": 32631},
                 },
             ),
             (
