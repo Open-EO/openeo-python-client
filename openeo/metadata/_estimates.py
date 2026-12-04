@@ -87,7 +87,7 @@ class _ProbeResult(NamedTuple):
 
 
 class _RequestFailure(NamedTuple):
-    """Marker (with reason) of a failed request in the request cache, to avoid repeating it."""
+    """Marker (with reason) of a failed request in the request cache."""
 
     error: str
 
@@ -236,7 +236,6 @@ class StacSizeEstimator:
     """Estimate dimension sizes from a STAC collection (and its API, if available)."""
 
     # Default, process-wide cache of STAC document requests
-    # Failures are cached too (as `_RequestFailure`), to avoid losing time on a STAC API that is down or degraded.
     _default_request_cache = SimpleDictCache()
 
     def __init__(
@@ -270,6 +269,7 @@ class StacSizeEstimator:
         return f"<{type(self).__name__} {self.collection_url!r}>"
 
     def _request_json(self, method: str, url: str, **kwargs) -> Optional[dict]:
+        # Failures are cached too (as `_RequestFailure`), to avoid losing time on a STAC API that is down or degraded.
         if method == "GET" and (cached := self._request_cache.get(url)) is not None:
             if isinstance(cached, _RequestFailure):
                 return None
