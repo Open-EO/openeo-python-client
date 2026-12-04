@@ -1,4 +1,5 @@
 import datetime
+import logging
 import time
 from unittest import mock
 
@@ -14,14 +15,19 @@ from openeo.metadata import (
     TemporalDimension,
     _EstimatedSize,
 )
-from openeo.metadata._estimates import StacSizeEstimator, with_estimated_dimension_sizes
+from openeo.metadata._estimates import (
+    StacSizeEstimator,
+    _RequestFailure,
+    with_estimated_dimension_sizes,
+)
 from openeo.util import BBoxDict
+from openeo.utils.caching import SimpleDictCache
 
 
 @pytest.fixture(autouse=True)
 def _clear_stac_size_estimation_cache():
     """Avoid leaking (process-wide) STAC request cache between tests."""
-    StacSizeEstimator._get_cache.clear()
+    StacSizeEstimator._default_request_cache.clear()
 
 
 ROOT_URL = "https://stac.test/v1"
@@ -292,11 +298,31 @@ class TestStacSizeEstimator:
             assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 1
         assert [r.url for r in stac.request_history].count(COLLECTION_URL) == 1
 
-    def test_get_failure_shared(self, stac):
+    def test_get_failure_shared(self, stac, caplog):
+        caplog.set_level(logging.DEBUG)
         stac.get(COLLECTION_URL, status_code=503)
         for _ in range(2):
             assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
         assert [r.url for r in stac.request_history] == [COLLECTION_URL]
+        cached = StacSizeEstimator._default_request_cache.get(COLLECTION_URL)
+        assert isinstance(cached, _RequestFailure)
+        assert "503" in cached.error
+        assert f"skipping request to {COLLECTION_URL!r} after cached failure" in caplog.text
+
+    def test_custom_cache(self, stac):
+        cache = SimpleDictCache()
+        for _ in range(2):
+            assert StacSizeEstimator(COLLECTION_URL, cache=cache).estimate_temporal_dimension_size(bbox=bbox()) == 1
+        assert [r.url for r in stac.request_history].count(COLLECTION_URL) == 1
+        assert cache.get(COLLECTION_URL) == COLLECTION
+        # Default (process-wide) cache is not involved
+        assert StacSizeEstimator._default_request_cache.get(COLLECTION_URL, default="miss") == "miss"
+        # Other cache (or e.g. after expiry of cached failure): new requests
+        assert (
+            StacSizeEstimator(COLLECTION_URL, cache=SimpleDictCache()).estimate_temporal_dimension_size(bbox=bbox())
+            == 1
+        )
+        assert [r.url for r in stac.request_history].count(COLLECTION_URL) == 2
 
     def test_time_budget(self, stac):
         def slow_collection(request, context):
