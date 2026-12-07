@@ -22,8 +22,12 @@ class Sleeper:
                 yield sleeper
     """
 
-    def __init__(self):
+    def __init__(self, max_real_sleep: float = 0.1):
+        """
+        :param max_real_sleep: upper bound (in seconds) of actual sleeping per `sleep` call.
+        """
         self.history = []
+        self._max_real_sleep = max_real_sleep
 
     @contextlib.contextmanager
     def patch(self, time_machine: time_machine.TimeMachineFixture) -> typing.Iterator[Sleeper]:
@@ -35,7 +39,7 @@ class Sleeper:
             # At least do some minimal sleeping to avoid messing up
             # Python internals or third party logic
             # that depend on actual sleeping
-            orig_sleep(min(seconds, 0.1))
+            orig_sleep(min(seconds, self._max_real_sleep))
 
         with mock.patch("time.sleep", new=sleep):
             yield self
