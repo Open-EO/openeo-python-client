@@ -35,6 +35,7 @@ from openeo.metadata import (
 )
 from openeo.metadata._extents import _EmptyExtent
 from openeo.util import BBoxDict, normalize_crs_or_passthrough, pyproj
+from openeo.utils.caching import BasicCache, SimpleDictCache
 
 _log = logging.getLogger(__name__)
 
@@ -83,6 +84,12 @@ class _ProbeResult(NamedTuple):
     number_matched: Optional[int]
     # Items (with limited set of fields) of the (capped) response page
     features: List[dict]
+
+
+class _RequestFailure(NamedTuple):
+    """Marker (with reason) of a failed request in the request cache."""
+
+    error: str
 
 
 def _contain_errors(f):
@@ -228,10 +235,8 @@ def _spatial_pixel_counts(bbox: BBoxDict, grid: _SpatialGrid) -> Optional[Tuple[
 class StacSizeEstimator:
     """Estimate dimension sizes from a STAC collection (and its API, if available)."""
 
-    # Process-wide cache of GET requests (URL to JSON document, e.g. collection or API root, or None on failure):
-    # collections typically share the same STAC API root, and some APIs strictly rate-limit (bursts of) requests.
-    # Failures are cached too, to avoid losing time on a STAC API that is down or degraded.
-    _get_cache: Dict[str, Optional[dict]] = {}
+    # Default, process-wide cache of STAC document requests
+    _default_request_cache = SimpleDictCache()
 
     def __init__(
         self,
@@ -241,16 +246,20 @@ class StacSizeEstimator:
         timeout: float = DEFAULT_TIMEOUT,
         time_budget: float = DEFAULT_TIME_BUDGET,
         session: Optional[requests.Session] = None,
+        cache: Optional[BasicCache] = None,
     ):
         """
         :param session: (optional) requests session to use.
             Note that retries are not desirable, given the limited time budget.
+        :param cache: (optional) custom cache for (GET) requests (collection and API root documents),
+            Defaults to a process-wide, unbounded cache without expiry.
         """
         self.collection_url = collection_url
         self.limit = limit
         self.timeout = timeout
         self.time_budget = time_budget
         self._session = session or requests.Session()
+        self._request_cache: BasicCache = cache if cache is not None else self._default_request_cache
         # Deadline (`time.monotonic` based) of the time budget, which starts at the first request.
         self._deadline: Optional[float] = None
         # Per estimator cache of probe results (also for failures, to avoid repeating slow/failing requests)
@@ -260,8 +269,11 @@ class StacSizeEstimator:
         return f"<{type(self).__name__} {self.collection_url!r}>"
 
     def _request_json(self, method: str, url: str, **kwargs) -> Optional[dict]:
-        if method == "GET" and url in self._get_cache:
-            return self._get_cache[url]
+        # Failures are cached too (as `_RequestFailure`), to avoid losing time on a STAC API that is down or degraded.
+        if method == "GET" and (cached := self._request_cache.get(url)) is not None:
+            if isinstance(cached, _RequestFailure):
+                return None
+            return cached
         if self._deadline is None:
             self._deadline = time.monotonic() + self.time_budget
         remaining = self._deadline - time.monotonic()
@@ -278,9 +290,11 @@ class StacSizeEstimator:
                 raise ValueError(f"Expected JSON object, but got {type(data).__name__}")
         except Exception as e:
             _log.debug(f"Size estimation: failed to get {url!r}: {e!r}")
-            data = None
+            if method == "GET":
+                self._request_cache.set(url, value=_RequestFailure(error=repr(e)))
+            return None
         if method == "GET":
-            self._get_cache[url] = data
+            self._request_cache.set(url, value=data)
         return data
 
     def get_collection(self) -> Optional[pystac.Collection]:

@@ -1,4 +1,6 @@
+import collections
 import datetime
+import logging
 import time
 from unittest import mock
 
@@ -14,14 +16,19 @@ from openeo.metadata import (
     TemporalDimension,
     _EstimatedSize,
 )
-from openeo.metadata._estimates import StacSizeEstimator, with_estimated_dimension_sizes
+from openeo.metadata._estimates import (
+    StacSizeEstimator,
+    _RequestFailure,
+    with_estimated_dimension_sizes,
+)
 from openeo.util import BBoxDict
+from openeo.utils.caching import SimpleDictCache
 
 
 @pytest.fixture(autouse=True)
 def _clear_stac_size_estimation_cache():
     """Avoid leaking (process-wide) STAC request cache between tests."""
-    StacSizeEstimator._get_cache.clear()
+    StacSizeEstimator._default_request_cache.clear()
 
 
 ROOT_URL = "https://stac.test/v1"
@@ -68,6 +75,11 @@ def stac(requests_mock):
     requests_mock.get(ROOT_URL, json=ROOT)
     requests_mock.post(SEARCH_URL, json={"features": [S2_ITEM]})
     return requests_mock
+
+
+def _request_histogram(requests_mock):
+    """Return a histogram of request URLs in the given `requests_mock`."""
+    return collections.Counter(r.url for r in requests_mock.request_history)
 
 
 def bbox(west=5, south=51, east=5.1, north=51.1, crs=4326) -> BBoxDict:
@@ -281,22 +293,51 @@ class TestStacSizeEstimator:
         assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
         assert [r.method for r in stac.request_history] == ["GET", "GET"]
 
-    def test_search_url_discovery_shared(self, stac):
-        stac.post(SEARCH_URL, json={"numberMatched": 12, "features": []})
-        for _ in range(2):
-            assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 12
-        assert [r.url for r in stac.request_history].count(ROOT_URL) == 1
+    def test_default_caching(self, stac):
+        estimator1 = StacSizeEstimator(COLLECTION_URL)
+        estimator2 = StacSizeEstimator(COLLECTION_URL)
 
-    def test_collection_shared(self, stac):
-        for _ in range(2):
-            assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) == 1
-        assert [r.url for r in stac.request_history].count(COLLECTION_URL) == 1
+        assert _request_histogram(stac) == {}
 
-    def test_get_failure_shared(self, stac):
+        assert estimator1.estimate_temporal_dimension_size(bbox=bbox()) == 1
+        assert _request_histogram(stac) == {ROOT_URL: 1, COLLECTION_URL: 1, SEARCH_URL: 1}
+
+        assert estimator2.estimate_temporal_dimension_size(bbox=bbox()) == 1
+        assert _request_histogram(stac) == {ROOT_URL: 1, COLLECTION_URL: 1, SEARCH_URL: 2}
+
+    def test_custom_caching(self, stac):
+        # Reuse cache between estimator 1 and 2, give estimator 3 its own cache:
+        cache1 = SimpleDictCache()
+        cache2 = cache1
+        cache3 = SimpleDictCache()
+
+        estimator1 = StacSizeEstimator(COLLECTION_URL, cache=cache1)
+        estimator2 = StacSizeEstimator(COLLECTION_URL, cache=cache2)
+        estimator3 = StacSizeEstimator(COLLECTION_URL, cache=cache3)
+
+        assert _request_histogram(stac) == {}
+
+        assert estimator1.estimate_temporal_dimension_size(bbox=bbox()) == 1
+        assert _request_histogram(stac) == {ROOT_URL: 1, COLLECTION_URL: 1, SEARCH_URL: 1}
+
+        assert estimator2.estimate_temporal_dimension_size(bbox=bbox()) == 1
+        assert _request_histogram(stac) == {ROOT_URL: 1, COLLECTION_URL: 1, SEARCH_URL: 2}
+
+        assert estimator3.estimate_temporal_dimension_size(bbox=bbox()) == 1
+        assert _request_histogram(stac) == {ROOT_URL: 2, COLLECTION_URL: 2, SEARCH_URL: 3}
+
+    def test_failure_caching(self, stac):
         stac.get(COLLECTION_URL, status_code=503)
-        for _ in range(2):
-            assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox()) is None
-        assert [r.url for r in stac.request_history] == [COLLECTION_URL]
+
+        estimator1 = StacSizeEstimator(COLLECTION_URL)
+        estimator2 = StacSizeEstimator(COLLECTION_URL)
+        assert _request_histogram(stac) == {}
+
+        assert estimator1.estimate_temporal_dimension_size(bbox=bbox()) is None
+        assert _request_histogram(stac) == {COLLECTION_URL: 1}
+
+        assert estimator2.estimate_temporal_dimension_size(bbox=bbox()) is None
+        assert _request_histogram(stac) == {COLLECTION_URL: 1}
 
     def test_time_budget(self, stac):
         def slow_collection(request, context):
