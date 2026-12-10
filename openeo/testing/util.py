@@ -22,7 +22,7 @@ class Sleeper:
                 yield sleeper
     """
 
-    def __init__(self, max_real_sleep: float = 0.1):
+    def __init__(self, *, max_real_sleep: float = 0.1):
         """
         :param max_real_sleep: upper bound (in seconds) of actual sleeping per `sleep` call.
         """
