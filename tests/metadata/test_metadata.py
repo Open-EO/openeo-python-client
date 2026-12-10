@@ -9,6 +9,7 @@ import pystac
 import pytest
 
 import openeo.api.process
+import openeo.metadata._crs
 from openeo.api.process import Parameter
 from openeo.metadata import (
     _PARAMETERIZED_VALUE,
@@ -304,7 +305,7 @@ class TestSpatialDimensionsXY:
             ("EPSG:4326", "EPSG:4326", True),
             ("EPSG:4326", 4326, True),
             (4326, "EPSG:4326", True),
-            ("EPSG:32631", "EPSG:4326", False),
+            ("EPSG:32631", 32631, True),
         ],
     )
     def test_filter_bbox_crs_normalisation(self, dim_crs, extent_crs, match):
@@ -318,6 +319,105 @@ class TestSpatialDimensionsXY:
             ((4, 5), (50, 51))
             if match
             else (dirty_equals.IsInstance(_NonConcreteExtent), dirty_equals.IsInstance(_NonConcreteExtent))
+        )
+
+    def test_filter_bbox_reprojection(self):
+        dim_xy = SpatialDimensionsXY(
+            SpatialDimension(name="x", axis="x", extent=(100_000, 900_000), crs=32631),
+            SpatialDimension(name="y", axis="y", extent=(3_000_000, 7_000_000), crs=32631),
+        )
+        dim_xy_filtered = dim_xy.filter_bbox(extent={"west": 3, "south": 51, "east": 3.5, "north": 51.3})
+        assert dim_xy_filtered == (
+            SpatialDimension(name="x", axis="x", extent=pytest.approx((500_000, 535_085), abs=1), crs=32631),
+            SpatialDimension(name="y", axis="y", extent=pytest.approx((5_649_825, 5_683_306), abs=1), crs=32631),
+        )
+
+    def test_filter_bbox_reprojection_without_pyproj(self, monkeypatch):
+        monkeypatch.setattr(openeo.metadata._crs, "pyproj", None)
+        dim_xy = SpatialDimensionsXY(
+            SpatialDimension(name="x", axis="x", extent=(100_000, 900_000), crs=32631),
+            SpatialDimension(name="y", axis="y", extent=(3_000_000, 7_000_000), crs=32631),
+        )
+        dim_xy_filtered = dim_xy.filter_bbox(extent={"west": 3, "south": 51, "east": 3.5, "north": 51.3})
+        assert dim_xy_filtered == (
+            SpatialDimension(name="x", axis="x", extent=dirty_equals.IsInstance(_NonConcreteExtent), crs=32631),
+            SpatialDimension(name="y", axis="y", extent=dirty_equals.IsInstance(_NonConcreteExtent), crs=32631),
+        )
+
+    # Like the (PROJJSON) reference system of the spatial dimensions of e.g. SENTINEL2_L2A on CDSE
+    AUTO_UTM_PROJJSON = {
+        "$schema": "https://proj.org/schemas/v0.2/projjson.schema.json",
+        "type": "GeodeticCRS",
+        "name": "AUTO 42001 (Universal Transverse Mercator)",
+        "id": {"authority": "OGC", "code": "Auto42001", "version": "1.3"},
+    }
+
+    @pytest.mark.parametrize("auto_utm_crs", [AUTO_UTM_PROJJSON, "AUTO:42001"])
+    @pytest.mark.parametrize(
+        ["extent", "expected_crs", "expected_x", "expected_y"],
+        [
+            (
+                {"west": 3, "south": 51, "east": 3.5, "north": 51.3},
+                32631,
+                (500_000, 535_085),
+                (5_649_825, 5_683_306),
+            ),
+            (
+                {"west": -70.7, "south": -33.5, "east": -70.5, "north": -33.4},
+                32719,
+                (341_904, 360_666),
+                (6_291_988, 6_303_362),
+            ),
+            (
+                # Bounding box partially outside the (lon/lat) extent of the dimensions
+                {"west": 3, "south": 51, "east": 3.5, "north": 70},
+                32631,
+                (500_000, 535_085),
+                (5_649_825, 5_761_156),
+            ),
+            (
+                # Bounding box in UTM
+                {"west": 500_000, "south": 5_649_825, "east": 535_085, "north": 5_683_306, "crs": 32631},
+                32631,
+                (500_000, 535_085),
+                (5_649_825, 5_683_306),
+            ),
+        ],
+    )
+    def test_filter_bbox_auto_utm(self, auto_utm_crs, extent, expected_crs, expected_x, expected_y):
+        dim_xy = SpatialDimensionsXY(
+            SpatialDimension(name="x", axis="x", extent=[-180, 180], crs=auto_utm_crs, step=10),
+            SpatialDimension(name="y", axis="y", extent=[-56, 52], crs=auto_utm_crs, step=10),
+        )
+        dim_xy_filtered = dim_xy.filter_bbox(extent=extent)
+        assert dim_xy_filtered == (
+            SpatialDimension(name="x", axis="x", extent=pytest.approx(expected_x, abs=1), crs=expected_crs, step=10),
+            SpatialDimension(name="y", axis="y", extent=pytest.approx(expected_y, abs=1), crs=expected_crs, step=10),
+        )
+
+    def test_filter_bbox_auto_utm_empty(self):
+        dim_xy = SpatialDimensionsXY(
+            SpatialDimension(name="x", axis="x", extent=[-180, 180], crs="AUTO:42001"),
+            SpatialDimension(name="y", axis="y", extent=[-56, 52], crs="AUTO:42001"),
+        )
+        dim_xy_filtered = dim_xy.filter_bbox(extent={"west": 3, "south": 60, "east": 3.5, "north": 61})
+        assert dim_xy_filtered == (
+            SpatialDimension(name="x", axis="x", extent=_EmptyExtent(), crs="AUTO:42001"),
+            SpatialDimension(name="y", axis="y", extent=_EmptyExtent(), crs="AUTO:42001"),
+        )
+
+    def test_filter_bbox_auto_utm_without_pyproj(self, monkeypatch):
+        monkeypatch.setattr(openeo.metadata._crs, "pyproj", None)
+        dim_xy = SpatialDimensionsXY(
+            SpatialDimension(name="x", axis="x", extent=[-180, 180], crs="AUTO:42001"),
+            SpatialDimension(name="y", axis="y", extent=[-56, 52], crs="AUTO:42001"),
+        )
+        dim_xy_filtered = dim_xy.filter_bbox(
+            extent={"west": 500_000, "south": 5_649_825, "east": 535_085, "north": 5_683_306, "crs": 32631}
+        )
+        assert dim_xy_filtered == (
+            SpatialDimension(name="x", axis="x", extent=dirty_equals.IsInstance(_NonConcreteExtent), crs="AUTO:42001"),
+            SpatialDimension(name="y", axis="y", extent=dirty_equals.IsInstance(_NonConcreteExtent), crs="AUTO:42001"),
         )
 
 
