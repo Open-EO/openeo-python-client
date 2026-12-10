@@ -564,6 +564,9 @@ or interact with the dataframe.
     # When done, stop the background thread
     manager.stop_job_thread()
 
+    # Alternatively, wait for the background thread to finish all jobs by itself
+    # manager.wait_for_job_thread()
+
 While the background thread is running, you can inspect the job database (e.g., with pandas or geopandas) to monitor progress, or perform other tasks in your main program. This is especially useful in interactive environments where you want to avoid blocking the UI or kernel.
 
 **Caveats:**
