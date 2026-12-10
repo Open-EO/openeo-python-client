@@ -215,7 +215,10 @@ class TestSTACAPIJobDatabase:
         ("df", "duplicate_ids"),
         [
             (pd.DataFrame({"item_id": ["a", "b", "a"], "x": [1, 2, 3]}), ["a"]),
-            (pd.DataFrame({"x": [1, 2, 3]}, index=[0, 1, 0    def test_initialize_from_df_duplicate_item_ids(
+            (pd.DataFrame({"x": [1, 2, 3]}, index=[0, 1, 0]), ["0"]),
+        ],
+    )
+    def test_initialize_from_df_duplicate_item_ids(
         self, requests_mock, job_db_not_exists, df, duplicate_ids
     ):
         bulk_mock = requests_mock.post(re.compile(r"http://fake-stac-api/collections.*"), json={})
