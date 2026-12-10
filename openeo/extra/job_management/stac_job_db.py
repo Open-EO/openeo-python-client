@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import logging
+import math
 from typing import Iterable, List, Optional, Union
 
 import geopandas as gpd
@@ -105,6 +106,13 @@ class STACAPIJobDatabase(JobDatabaseInterface):
             elif on_exists == "append":
                 existing_df = self.get_by_status([])
                 df = self._normalize_df(df)
+                self._check_unique_item_ids(df)
+                collisions = df["item_id"][df["item_id"].isin(existing_df["item_id"])]
+                if not collisions.empty:
+                    raise ValueError(
+                        f"Can not append: item_id(s) already exist in job database: {collisions.tolist()[:10]}."
+                        " Set an explicit, unique 'item_id' column on the dataframe."
+                    )
                 df = pd.concat([existing_df, df], ignore_index=True).replace({np.nan: None})
                 self.persist(df)
                 return self
@@ -113,9 +121,19 @@ class STACAPIJobDatabase(JobDatabaseInterface):
                 raise ValueError(f"Invalid on_exists={on_exists!r}")
 
         df = self._normalize_df(df)
+        self._check_unique_item_ids(df)
         self.persist(df)
         # Return self to allow chaining with constructor.
         return self
+
+    @staticmethod
+    def _check_unique_item_ids(df: pd.DataFrame):
+        duplicates = df["item_id"][df["item_id"].duplicated()].unique()
+        if len(duplicates) > 0:
+            raise ValueError(
+                f"Duplicate item_id(s) in dataframe: {duplicates.tolist()[:10]}."
+                " Set an explicit, unique 'item_id' column (or a unique index) on the dataframe."
+            )
 
     def series_from(self, item: pystac.Item) -> pd.Series:
         """
@@ -137,7 +155,8 @@ class STACAPIJobDatabase(JobDatabaseInterface):
         :param geometry_name: Name of the geometry column in the series.
         :return: pystac.Item
         """
-        series_dict = series.to_dict()
+        # Missing/non-finite values (NaN, inf, NaT, NA) are not JSON compliant: convert to None (#983)
+        series_dict = {k: _json_safe(v) for k, v in series.items()}
         item_id = series_dict.pop("item_id")
         item_dict = {}
         item_dict.setdefault("stac_version", pystac.get_stac_version())
@@ -179,6 +198,8 @@ class STACAPIJobDatabase(JobDatabaseInterface):
         """Build a DataFrame from a STAC ItemSearch result."""
         series = [self.series_from(item) for item in search_result.items()]
         df = pd.DataFrame(series).reset_index(names=["item_id"])
+        # Use item id as index: stable row label across queries (#984)
+        df.index = pd.Index(df["item_id"].values)
         return df
 
     def get_by_status(self, statuses: Iterable[str], max: Optional[int] = None) -> pd.DataFrame:
@@ -313,6 +334,21 @@ _EXPECTED_STATUS_POST = [
     requests.status_codes.codes.created,
     requests.status_codes.codes.accepted,
 ]
+
+
+def _json_safe(value):
+    """Recursively replace NaN, infinity and other missing values with None."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_json_safe(v) for v in value)
+    if isinstance(value, np.ndarray):
+        return [_json_safe(v) for v in value.tolist()]
+    if isinstance(value, (float, np.floating)) and not math.isfinite(value):
+        return None
+    if pd.api.types.is_scalar(value) and pd.isna(value):
+        return None
+    return value
 
 
 def _check_response_status(response: requests.Response, expected_status_codes: List[int], raise_exc: bool = False):

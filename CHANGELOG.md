@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `STACAPIJobDatabase`: convert missing values (NaN) to `null` when persisting, to avoid `InvalidJSONError: Out of range float values are not JSON compliant` ([#983](https://github.com/Open-EO/openeo-python-client/issues/983))
+- `STACAPIJobDatabase`: use item id as DataFrame index (instead of a per-query positional index), so that thread worker updates in `MultiBackendJobManager` target the correct items. Fixes `ValueError: cannot reindex on an axis with duplicate labels` ([#984](https://github.com/Open-EO/openeo-python-client/issues/984))
+- `STACAPIJobDatabase.initialize_from_df`: reject duplicate `item_id` values before persistence, whether they come from an explicit `item_id` column or repeated DataFrame index values. In append mode, reject `item_id` values that already exist in the collection as well, preventing accidental STAC item overwrites. Errors list up to ten offending IDs and recommend setting an explicit, unique `item_id` column
+
 
 ## [0.55.1] - 2026-12-03
 
