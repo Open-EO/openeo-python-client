@@ -402,6 +402,24 @@ class MultiBackendJobManager:
         self._thread = Thread(target=run_loop)
         self._thread.start()
 
+    def wait_for_job_thread(self, timeout_seconds: Optional[float] = None) -> bool:
+        """
+        Wait for the job thread (started with :py:meth:`start_job_thread`)
+        to finish by itself, e.g. when all jobs are finished, failed, or canceled.
+
+        :param timeout_seconds: The maximum time to wait.
+            By default, it will wait indefinitely.
+        :return: ``True`` if the job thread finished (or there is no job thread),
+            ``False`` if it is still running after the timeout.
+
+        .. versionadded:: 0.56.0
+        """
+        if self._thread is None:
+            _log.warning("No job thread to wait for")
+            return True
+        self._thread.join(timeout_seconds)
+        return not self._thread.is_alive()
+
     def stop_job_thread(self, timeout_seconds: Optional[float] = _UNSET):
         """
         Stop the job polling thread.

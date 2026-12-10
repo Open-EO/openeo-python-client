@@ -346,9 +346,7 @@ class TestMultiBackendJobManager:
         job_db = CsvJobDatabase(job_db_path).initialize_from_df(df)
 
         job_manager.start_job_thread(start_job=self._create_year_job, job_db=job_db)
-        # Job thread stops by itself when all jobs are done (sleeping is instant thanks to `sleep_mock`)
-        job_manager._thread.join(timeout=10)
-        assert not job_manager._thread.is_alive()
+        assert job_manager.wait_for_job_thread(timeout_seconds=10)
         job_manager.stop_job_thread()
         # TODO #645 how to collect stats with the threaded run_job?
         assert sleep_mock.call_count > 10
