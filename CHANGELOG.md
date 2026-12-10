@@ -1203,12 +1203,8 @@ Minor release to address version packaging issue.
 
 ### Removed
 
-- Remove duplicate and broken `Connection.list_processgraphs`
-
-### Fixed
-
-- Various documentation fixes and tweaks
-- Avoid `merge_cubes` warning when using non-band-math `DataCube` operators
+- Remove outdated batch job result download logic left-overs
+- Remove (outdated) abstract base class `openeo.job.Job`: did not add value, only caused maintenance overhead. ([#115](https://github.com/Open-EO/openeo-python-client/issues/115))
 
 
 ## [0.4.9] - 2021-01-29
@@ -1219,7 +1215,7 @@ Minor release to address version packaging issue.
   Handling of the legacy non-standard west-east-north-south positional argument order is preserved for now ([#136](https://github.com/Open-EO/openeo-python-client/issues/136))
 - Add "band math" methods `DataCube.ln()`, `DataCube.logarithm(base)`, `DataCube.log10()` and `DataCube.log2()`
 - Improved support for creating and handling parameters when defining user-defined processes (EP-3698)
-- Initial Jupyter integration: add rich HTML rendering for backend metadata (collections, file formats, UDF runtimes, ...)
+- Initial Jupyter integration: add rich HTML rendering of backend metadata (collections, file formats, UDF runtimes, ...)
   ([#170](https://github.com/Open-EO/openeo-python-client/pull/170))
 - add `resolution_merge` process (experimental) (EP-3687, [openeo-processes#221](https://github.com/Open-EO/openeo-processes/pull/221))
 - add `sar_backscatter` process (experimental) (EP-3612, [openeo-processes#210](https://github.com/Open-EO/openeo-processes/pull/210))
@@ -1288,3 +1284,13 @@ Minor release to address version packaging issue.
 
 ### Fixed
 - Fix `kwargs` handling in `TimingLogger` decorator
+
+
+## [0.4.4] - 2020-08-20
+
+### Added
+- Add `openeo-auth` command line tool to manage OpenID Connect (and basic auth) related configs (EP-3377/EP-3493)
+- Support for using config files for OpenID Connect and basic auth based authentication, instead of hardcoding credentials (EP-3377/EP-3493)
+
+### Fixed
+- Fix target_band handling in `DataCube.ndvi` (EP-3496)
