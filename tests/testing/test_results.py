@@ -6,6 +6,7 @@ from typing import List, Optional, Union
 
 import dirty_equals
 import numpy
+import pandas
 import pytest
 import xarray
 
@@ -443,6 +444,58 @@ class TestAssertJobResults:
         ds.to_netcdf(expected_dir / "data.nc")
         ds.to_netcdf(actual_dir / "data.nc")
         assert_job_results_allclose(actual=actual_dir, expected=expected_dir, tmp_path=tmp_path)
+
+    def test_allclose_parquet_mismatch_is_reported(self, tmp_path, actual_dir, expected_dir):
+        expected = pandas.DataFrame({"ADM4": ["a", "b"], "value": [10.0, 20.0]})
+        actual = pandas.DataFrame({"ADM4": ["a", "b"], "value": [10.0, 99.0]})
+        expected.to_parquet(expected_dir / "timeseries.parquet", index=False)
+        actual.to_parquet(actual_dir / "timeseries.parquet", index=False)
+
+        with pytest.raises(AssertionError, match=r"(?s)timeseries\.parquet.*value"):
+            assert_job_results_allclose(actual=actual_dir, expected=expected_dir, tmp_path=tmp_path)
+
+    def test_allclose_parquet_aligns_rows_by_key_and_uses_tolerance(self, tmp_path, actual_dir, expected_dir):
+        expected = pandas.DataFrame({"ADM4": ["a", "b"], "value": [10.0, 20.0]})
+        actual = pandas.DataFrame({"ADM4": ["b", "a"], "value": [20.05, 10.05]})
+        expected.to_parquet(expected_dir / "timeseries.parquet", index=False)
+        actual.to_parquet(actual_dir / "timeseries.parquet", index=False)
+
+        assert_job_results_allclose(
+            actual=actual_dir,
+            expected=expected_dir,
+            tmp_path=tmp_path,
+            rtol=0.01,
+            parquet_key="ADM4",
+        )
+
+    def test_allclose_parquet_requires_unique_key(self, tmp_path, actual_dir, expected_dir):
+        expected = pandas.DataFrame({"ADM4": ["a", "b"], "value": [10.0, 20.0]})
+        actual = pandas.DataFrame({"ADM4": ["a", "a"], "value": [10.0, 20.0]})
+        expected.to_parquet(expected_dir / "timeseries.parquet", index=False)
+        actual.to_parquet(actual_dir / "timeseries.parquet", index=False)
+
+        with pytest.raises(AssertionError, match="Parquet key 'ADM4' must be unique"):
+            assert_job_results_allclose(
+                actual=actual_dir, expected=expected_dir, tmp_path=tmp_path, parquet_key="ADM4"
+            )
+
+    def test_allclose_parquet_compares_geometry(self, tmp_path, actual_dir, expected_dir):
+        import geopandas
+        from shapely.geometry import Point
+
+        expected = geopandas.GeoDataFrame(
+            {"ADM4": ["a"], "value": [10.0]}, geometry=[Point(0, 0)], crs="EPSG:4326"
+        )
+        actual = geopandas.GeoDataFrame(
+            {"ADM4": ["a"], "value": [10.0]}, geometry=[Point(0, 1)], crs="EPSG:4326"
+        )
+        expected.to_parquet(expected_dir / "timeseries.parquet", index=False)
+        actual.to_parquet(actual_dir / "timeseries.parquet", index=False)
+
+        with pytest.raises(AssertionError, match="Geometry column 'geometry' differs"):
+            assert_job_results_allclose(
+                actual=actual_dir, expected=expected_dir, tmp_path=tmp_path, parquet_key="ADM4"
+            )
 
     def test_allclose_xy_success(self, tmp_path, actual_dir, expected_dir):
         expected_ds = xarray.Dataset(
