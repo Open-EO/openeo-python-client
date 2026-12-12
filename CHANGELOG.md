@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 ### Fixed
+- Avoid warning about unknown bands when requested names match STAC item-assets data keys. ([#999](https://github.com/Open-EO/openeo-python-client/issues/999))
 
 
 ## [0.55.1] - 2026-12-03

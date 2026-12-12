@@ -520,7 +520,10 @@ class DataCube(_ProcessGraphAbstraction):
 
         graph = PGNode("load_stac", arguments=arguments)
         try:
-            metadata = metadata_from_stac(url)
+            if isinstance(bands, list):
+                metadata = metadata_from_stac(url, requested_bands=bands)
+            else:
+                metadata = metadata_from_stac(url)
             # TODO: also apply spatial/temporal filters to metadata?
 
             if isinstance(bands, list):

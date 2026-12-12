@@ -983,7 +983,7 @@ class CollectionMetadata(CubeMetadata):
         return f"CollectionMetadata({self.extent} - {bands} - {self.dimension_names()})"
 
 
-def metadata_from_stac(url: str) -> CubeMetadata:
+def metadata_from_stac(url: str, *, requested_bands: Optional[List[str]] = None) -> CubeMetadata:
     """
     Reads the band metadata a static STAC catalog or a STAC API Collection and returns it as a :py:class:`CubeMetadata`
 
@@ -992,11 +992,13 @@ def metadata_from_stac(url: str) -> CubeMetadata:
       - Otherwise: apply openEO-style defaults (x, y, t) and (for Collection/Item) keep bands dimension even if empty.
 
     :param url: The URL to a static STAC catalog (STAC Item, STAC Collection, or STAC Catalog) or a specific STAC API Collection
+    :param requested_bands: Optional band names requested by ``load_stac``. Used only to recognize matching data-role
+        item-asset keys when no explicit band metadata is available.
     :return: A :py:class:`CubeMetadata` containing the DataCube band metadata from the url.
     """
     stac_object = pystac.read_file(href=url)
     parser = _StacMetadataParser()
-    return parser.metadata_from_stac_object(stac_object)
+    return parser.metadata_from_stac_object(stac_object, requested_bands=requested_bands)
 
 
 # Sniff for PySTAC support for Collection.item_assets (in STAC core since 1.1)
@@ -1051,14 +1053,18 @@ class _StacMetadataParser:
             # Use caching trick to avoid duplicate warnings
             self._warn = functools.lru_cache(maxsize=1000)(self._warn)
 
-    def metadata_from_stac_object(self, stac_object: pystac.STACObject) -> CubeMetadata:
+    def metadata_from_stac_object(
+        self, stac_object: pystac.STACObject, *, requested_bands: Optional[List[str]] = None
+    ) -> CubeMetadata:
         """
         Build cube metadata from a STAC object.
         """
-        dimensions = self.dimensions_from_stac_object(stac_object=stac_object)
+        dimensions = self.dimensions_from_stac_object(stac_object=stac_object, requested_bands=requested_bands)
         return CubeMetadata(dimensions=dimensions)
 
-    def dimensions_from_stac_object(self, stac_object: pystac.STACObject) -> List[Dimension]:
+    def dimensions_from_stac_object(
+        self, stac_object: pystac.STACObject, *, requested_bands: Optional[List[str]] = None
+    ) -> List[Dimension]:
         """
         Build dimension metadata from a STAC object.
 
@@ -1066,7 +1072,7 @@ class _StacMetadataParser:
           - If cube:dimensions exists: treat it as source of truth (it may omit x/y/t/bands).
           - Otherwise: apply openEO-style defaults (x, y, bands, optional t).
         """
-        bands = self.bands_from_stac_object(stac_object)
+        bands = self.bands_from_stac_object(stac_object, requested_bands=requested_bands)
         if self._has_cube_dimensions(stac_object):
             return self._parse_declared_dimensions(stac_object=stac_object, bands=bands)
 
@@ -1241,17 +1247,19 @@ class _StacMetadataParser:
             wavelength_um=data.get("eo:center_wavelength"),
         )
 
-    def bands_from_stac_object(self, obj: Union[pystac.STACObject, pystac.Asset]) -> _BandList:
+    def bands_from_stac_object(
+        self, obj: Union[pystac.STACObject, pystac.Asset], *, requested_bands: Optional[List[str]] = None
+    ) -> _BandList:
         """
         Extract band listing from a STAC object (Collection, Catalog, Item or Asset).
         """
         # Note: first check for Collection, as it is a subclass of Catalog
         if isinstance(obj, pystac.Collection):
-            return self.bands_from_stac_collection(collection=obj)
+            return self.bands_from_stac_collection(collection=obj, requested_bands=requested_bands)
         elif isinstance(obj, pystac.Catalog):
             return self.bands_from_stac_catalog(catalog=obj)
         elif isinstance(obj, pystac.Item):
-            return self.bands_from_stac_item(item=obj)
+            return self.bands_from_stac_item(item=obj, requested_bands=requested_bands)
         elif isinstance(obj, pystac.Asset):
             return self.bands_from_stac_asset(asset=obj)
         else:
@@ -1283,6 +1291,7 @@ class _StacMetadataParser:
         consult_items: bool = True,
         consult_assets: bool = True,
         on_empty: str = _ON_EMPTY_WARN,
+        requested_bands: Optional[List[str]] = None,
     ) -> _BandList:
         """
         Extract band listing from a STAC Collection.
@@ -1302,20 +1311,20 @@ class _StacMetadataParser:
             return _BandList(self._band_from_common_bands_metadata(b) for b in collection.extra_fields["bands"])
         # Check item assets if available
         elif _PYSTAC_1_12_ITEM_ASSETS and collection.item_assets:
-            return self._bands_from_item_assets(collection.item_assets)
+            return self._bands_from_item_assets(collection.item_assets, requested_bands=requested_bands)
         elif (
             collection.ext.has("item_assets")
             and collection.extra_fields.get("item-assets")
             and collection.ext.item_assets
         ):
-            return self._bands_from_item_assets(collection.ext.item_assets)
+            return self._bands_from_item_assets(collection.ext.item_assets, requested_bands=requested_bands)
         elif collection.extra_fields.get("item_assets"):
             # Workaround for lack of support for STAC 1.1 core item_assets with pystac < 1.12
             item_assets = {
                 k: pystac.extensions.item_assets.AssetDefinition(properties=v, owner=collection)
                 for k, v in collection.extra_fields["item_assets"].items()
             }
-            return self._bands_from_item_assets(item_assets)
+            return self._bands_from_item_assets(item_assets, requested_bands=requested_bands)
         # If no band metadata so far: traverse items in collection
         elif consult_items:
             self._warn("bands_from_stac_collection: consulting items for band metadata")
@@ -1339,6 +1348,7 @@ class _StacMetadataParser:
         consult_collection: bool = True,
         consult_assets: bool = True,
         on_empty: str = _ON_EMPTY_WARN,
+        requested_bands: Optional[List[str]] = None,
     ) -> _BandList:
         """
         Extract band listing from a STAC Item.
@@ -1350,7 +1360,9 @@ class _StacMetadataParser:
         elif "bands" in item.properties:
             return _BandList(self._band_from_common_bands_metadata(b) for b in item.properties["bands"])
         elif consult_collection and (parent_collection := item.get_collection()) is not None:
-            return self.bands_from_stac_collection(collection=parent_collection, consult_items=False)
+            return self.bands_from_stac_collection(
+                collection=parent_collection, consult_items=False, requested_bands=requested_bands
+            )
         elif consult_assets:
             # TODO: filter on asset roles?
             bands = _BandList.merge(
@@ -1425,6 +1437,8 @@ class _StacMetadataParser:
                 "pystac.ItemAssetDefinition",  # TODO: non-string type hint once pystac dependency is bumped to at least 1.12
             ],
         ],
+        *,
+        requested_bands: Optional[List[str]] = None,
     ) -> _BandList:
         """
         Get bands extracted from assets defined under
@@ -1434,5 +1448,21 @@ class _StacMetadataParser:
         band order might be ill-defined.
         """
         self._warn("Deriving band listing from unordered `item_assets`")
-        # TODO: filter on asset roles?
-        return _BandList.merge(self._bands_from_item_asset_definition(a) for a in item_assets.values())
+        bands = _BandList.merge(self._bands_from_item_asset_definition(a) for a in item_assets.values())
+        if bands:
+            return bands
+
+        # Some STAC 1.0 collections identify requested data bands by item-asset key only.
+        # Preserve empty or explicit metadata when no matching request was supplied.
+        if requested_bands is None or any(
+            "bands" in asset.properties or "eo:bands" in asset.properties for asset in item_assets.values()
+        ):
+            return bands
+
+        return _BandList(
+            Band(name=asset_name)
+            for asset_name, asset in item_assets.items()
+            if asset_name in requested_bands
+            and isinstance(asset.properties.get("roles"), (list, tuple))
+            and "data" in asset.properties["roles"]
+        )
