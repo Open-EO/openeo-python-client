@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Jupyter rendering of cube metadata now shows estimated sizes (`≈`) of the spatial and temporal dimensions, based on STAC metadata and a quick STAC API search (`load_stac`, and `load_collection` with a `derived_from` link). This is an initial, best-effort implementation: estimates may deviate or be missing. ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Compare `.parquet` result assets in `assert_job_results_allclose`, with numeric tolerances and optional row-key alignment. ([#1000](https://github.com/Open-EO/openeo-python-client/issues/1000))
 
 ### Changed
 

@@ -453,6 +453,122 @@ def _as_job_results_download(
         raise ValueError(f"Expected a directory with job result assets, but got {job_results!r}")
 
 
+def _read_parquet(path: Path):
+    """Read a GeoParquet file as a GeoDataFrame, or plain Parquet as a DataFrame."""
+    import geopandas
+    import pandas
+
+    try:
+        return geopandas.read_parquet(path)
+    except ValueError as e:
+        # GeoPandas rejects regular Parquet files without GeoParquet metadata.
+        if "Missing geo metadata" not in str(e):
+            raise
+        return pandas.read_parquet(path)
+
+
+def _compare_parquet(
+    actual: Union[str, Path],
+    expected: Union[str, Path],
+    *,
+    rtol: float,
+    atol: float,
+    key: Optional[str] = None,
+) -> List[str]:
+    """Compare Parquet tables, optionally aligning rows by a unique stable key."""
+    import pandas
+    from geopandas.array import GeometryDtype
+
+    try:
+        actual_frame = _read_parquet(Path(actual))
+        expected_frame = _read_parquet(Path(expected))
+    except Exception as e:
+        return [f"Could not read Parquet assets: {type(e).__name__}: {e}"]
+
+    if not actual_frame.columns.is_unique or not expected_frame.columns.is_unique:
+        return ["Parquet assets must have unique column names"]
+
+    actual_columns = set(actual_frame.columns)
+    expected_columns = set(expected_frame.columns)
+    if actual_columns != expected_columns:
+        actual_only = actual_columns - expected_columns
+        expected_only = expected_columns - actual_columns
+        return [f"Parquet column mismatch: only in actual {actual_only!r}; only in expected {expected_only!r}"]
+
+    if len(actual_frame) != len(expected_frame):
+        return [f"Parquet row count mismatch: {len(actual_frame)} != {len(expected_frame)}"]
+
+    if key is not None:
+        if not isinstance(key, str) or key not in actual_columns:
+            return [f"Parquet key {key!r} is not a column in both assets"]
+        if actual_frame[key].isna().any() or expected_frame[key].isna().any():
+            return [f"Parquet key {key!r} contains missing values"]
+        actual_index = actual_frame.set_index(key, drop=False).index
+        expected_index = expected_frame.set_index(key, drop=False).index
+        if not actual_index.is_unique or not expected_index.is_unique:
+            return [f"Parquet key {key!r} must be unique in both assets"]
+        actual_only = actual_index.difference(expected_index)
+        expected_only = expected_index.difference(actual_index)
+        if len(actual_only) or len(expected_only):
+            return [
+                f"Parquet key mismatch: only in actual {list(actual_only)!r}; "
+                f"only in expected {list(expected_only)!r}"
+            ]
+        expected_indexed = expected_frame.set_index(key, drop=False)
+        actual_frame = actual_frame.set_index(key, drop=False).loc[expected_index]
+        expected_frame = expected_indexed.loc[expected_index]
+    else:
+        # Without an explicit key, preserve the existing row-order semantics.
+        actual_frame = actual_frame.reset_index(drop=True)
+        expected_frame = expected_frame.reset_index(drop=True)
+
+    actual_frame = actual_frame[expected_frame.columns]
+    actual_geometry_columns = {
+        column for column in actual_frame.columns if isinstance(actual_frame[column].dtype, GeometryDtype)
+    }
+    expected_geometry_columns = {
+        column for column in expected_frame.columns if isinstance(expected_frame[column].dtype, GeometryDtype)
+    }
+    if actual_geometry_columns != expected_geometry_columns:
+        return [f"Parquet geometry column mismatch: {actual_geometry_columns!r} != {expected_geometry_columns!r}"]
+
+    issues = []
+    for column in sorted(actual_geometry_columns):
+        actual_geometry = actual_frame[column]
+        expected_geometry = expected_frame[column]
+        if actual_geometry.crs != expected_geometry.crs:
+            issues.append(
+                f"CRS mismatch for geometry column {column!r}: "
+                f"{actual_geometry.crs!r} != {expected_geometry.crs!r}"
+            )
+        equal = actual_geometry.geom_equals(expected_geometry).fillna(False)
+        equal |= actual_geometry.isna() & expected_geometry.isna()
+        mismatches = [index for index, same in enumerate(equal.tolist()) if not same]
+        if mismatches:
+            rows = []
+            for index in mismatches[:10]:
+                row_key = actual_frame[key].iloc[index] if key is not None else index
+                rows.append(f"{row_key!r}: {actual_geometry.iloc[index]!r} != {expected_geometry.iloc[index]!r}")
+            if len(mismatches) > len(rows):
+                rows.append(f"... and {len(mismatches) - len(rows)} more")
+            issues.append(f"Geometry column {column!r} differs for rows: {', '.join(rows)}")
+
+    actual_values = actual_frame.drop(columns=actual_geometry_columns)
+    expected_values = expected_frame.drop(columns=expected_geometry_columns)
+    try:
+        pandas.testing.assert_frame_equal(
+            actual_values,
+            expected_values,
+            check_dtype=False,
+            check_exact=False,
+            rtol=rtol,
+            atol=atol,
+        )
+    except AssertionError as e:
+        issues.append(f"Parquet data mismatch: {repr_truncate(str(e), width=1000)}")
+    return issues
+
+
 def _compare_job_results(
     actual: Union[BatchJob, JobResults, str, Path],
     expected: Union[BatchJob, JobResults, str, Path],
@@ -460,6 +576,7 @@ def _compare_job_results(
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
+    parquet_key: Optional[str] = None,
     tmp_path: Optional[Path] = None,
 ) -> List[str]:
     """
@@ -500,6 +617,11 @@ def _compare_job_results(
             issues = _compare_xarray_dataarray(
                 actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, pixel_tolerance=pixel_tolerance
             )
+            if issues:
+                all_issues.append(f"Issues for file {filename!r}:")
+                all_issues.extend(issues)
+        elif expected_path.suffix.lower() == ".parquet":
+            issues = _compare_parquet(actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, key=parquet_key)
             if issues:
                 all_issues.append(f"Issues for file {filename!r}:")
                 all_issues.extend(issues)
@@ -648,6 +770,7 @@ def assert_job_results_allclose(
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
+    parquet_key: Optional[str] = None,
     tmp_path: Optional[Path] = None,
 ):
     """
@@ -661,6 +784,8 @@ def assert_job_results_allclose(
     :param atol: absolute tolerance
     :param pixel_tolerance: maximum fraction of pixels (in percent)
         that is allowed to be significantly different (considering ``atol`` and ``rtol``)
+    :param parquet_key: optional unique column used to align rows in Parquet assets; without it, file order is
+        used
     :param tmp_path: root temp path to download results if needed.
         It's recommended to pass pytest's `tmp_path` fixture here
     :raises AssertionError: if not equal within the given tolerance
@@ -671,7 +796,13 @@ def assert_job_results_allclose(
         This function is experimental and subject to change.
     """
     issues = _compare_job_results(
-        actual, expected, rtol=rtol, atol=atol, pixel_tolerance=pixel_tolerance, tmp_path=tmp_path
+        actual,
+        expected,
+        rtol=rtol,
+        atol=atol,
+        pixel_tolerance=pixel_tolerance,
+        parquet_key=parquet_key,
+        tmp_path=tmp_path,
     )
     if issues:
         raise AssertionError("\n".join(issues))
