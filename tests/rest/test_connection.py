@@ -3520,8 +3520,8 @@ class TestLoadStac:
         # TODO #743: Do this properly through appropriate STAC metadata
         from openeo.metadata import metadata_from_stac as orig_metadata_from_stac
 
-        def metadata_from_stac(url: str):
-            metadata = orig_metadata_from_stac(url=url)
+        def metadata_from_stac(url: str, **kwargs):
+            metadata = orig_metadata_from_stac(url=url, **kwargs)
             assert metadata.has_band_dimension()
             metadata = metadata.drop_dimension("bands")
             assert not metadata.has_band_dimension()
@@ -3558,6 +3558,68 @@ class TestLoadStac:
             "bands": ["B01", "B02"],
         }
 
+    def test_load_stac_band_filtering_with_item_assets_data_keys(self, dummy_backend, build_stac_ref, caplog):
+        caplog.set_level(logging.WARNING)
+        stac_ref = build_stac_ref(
+            StacDummyBuilder.collection(
+                stac_version="1.0.0",
+                stac_extensions=["https://stac-extensions.github.io/item-assets/v1.0.0/schema.json"],
+                item_assets={
+                    "vv": {"type": "image/tiff", "roles": ["data"]},
+                    "vh": {"type": "image/tiff", "roles": ["data"]},
+                    "metadata": {"type": "application/xml", "roles": ["metadata"]},
+                    "thumbnail": {"type": "image/png", "roles": ["thumbnail"]},
+                },
+            )
+        )
+
+        cube = dummy_backend.connection.load_stac(stac_ref, bands=["vv", "vh"])
+        assert cube.metadata.band_names == ["vv", "vh"]
+        assert caplog.messages == ["Deriving band listing from unordered `item_assets`"]
+
+        cube.execute()
+        assert dummy_backend.get_pg("load_stac")["arguments"] == {
+            "url": stac_ref,
+            "bands": ["vv", "vh"],
+        }
+
+        caplog.clear()
+        metadata_cube = dummy_backend.connection.load_stac(stac_ref)
+        assert metadata_cube.metadata.band_names == []
+        assert caplog.messages == ["Deriving band listing from unordered `item_assets`"]
+
+        caplog.clear()
+        non_data_cube = dummy_backend.connection.load_stac(stac_ref, bands=["metadata", "thumbnail"])
+        assert non_data_cube.metadata.band_names == ["metadata", "thumbnail"]
+        assert "The specified bands ['metadata', 'thumbnail'] in `load_stac`" in caplog.text
+        assert "unknown bands: ['metadata', 'thumbnail']" in caplog.text
+
+        explicit_stac_ref = build_stac_ref(
+            StacDummyBuilder.collection(
+                stac_version="1.0.0",
+                stac_extensions=[
+                    "https://stac-extensions.github.io/item-assets/v1.0.0/schema.json",
+                    "https://stac-extensions.github.io/eo/v1.1.0/schema.json",
+                ],
+                item_assets={
+                    "vv": {
+                        "type": "image/tiff",
+                        "roles": ["data"],
+                        "eo:bands": [{"name": "polarization-vv"}],
+                    },
+                },
+            )
+        )
+        caplog.clear()
+        explicit_metadata_cube = dummy_backend.connection.load_stac(explicit_stac_ref)
+        assert explicit_metadata_cube.metadata.band_names == ["polarization-vv"]
+        assert caplog.messages == ["Deriving band listing from unordered `item_assets`"]
+
+        caplog.clear()
+        dummy_backend.connection.load_stac(explicit_stac_ref, bands=["vv"])
+        assert "The specified bands ['vv'] in `load_stac`" in caplog.text
+        assert "bands ['polarization-vv'] found in the STAC metadata" in caplog.text
+
     @pytest.mark.parametrize(
         ["bands", "expected_pg_args", "expected_warning"],
         [
@@ -3578,7 +3640,7 @@ class TestLoadStac:
         # TODO #743: Do this properly through appropriate STAC metadata
         from openeo.metadata import metadata_from_stac as orig_metadata_from_stac
 
-        def metadata_from_stac(url: str):
+        def metadata_from_stac(url: str, **kwargs):
             return CubeMetadata(dimensions=[BandDimension(name="bandzz", bands=[Band("Bz1"), Band("Bz2")])])
 
         with mock.patch("openeo.rest.datacube.metadata_from_stac", new=metadata_from_stac):
