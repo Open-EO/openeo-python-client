@@ -296,14 +296,6 @@ class DataCube(_ProcessGraphAbstraction):
                 metadata = metadata.filter_bands(bands)
             arguments['bands'] = bands
 
-        if metadata and stac_url:
-            metadata = with_estimated_dimension_sizes(
-                metadata=metadata,
-                estimator=StacSizeEstimator(collection_url=stac_url),
-                spatial_extent=spatial_extent,
-                temporal_extent=temporal_extent,
-            )
-
         if isinstance(collection_id, str) and connection:
             queryables = lambda: _Queryables.from_openeo_collection(collection_id=collection_id, connection=connection)
         else:
@@ -315,6 +307,15 @@ class DataCube(_ProcessGraphAbstraction):
         )
         if properties is not None:
             arguments["properties"] = properties
+
+        if metadata and stac_url:
+            metadata = with_estimated_dimension_sizes(
+                metadata=metadata,
+                estimator=StacSizeEstimator(collection_url=stac_url),
+                spatial_extent=spatial_extent,
+                temporal_extent=temporal_extent,
+                properties=properties,
+            )
 
         pg = PGNode(
             process_id='load_collection',
@@ -557,6 +558,7 @@ class DataCube(_ProcessGraphAbstraction):
                 estimator=StacSizeEstimator(collection_url=url),
                 spatial_extent=spatial_extent,
                 temporal_extent=temporal_extent,
+                properties=properties,
             )
 
         return cls(graph=graph, connection=connection, metadata=metadata)
@@ -576,6 +578,10 @@ class DataCube(_ProcessGraphAbstraction):
             assert start_date is None and end_date is None and extent is None
             return args[0]
         elif len(args) == 0 and isinstance(extent, (Parameter, _FromNodeMixin)):
+            assert start_date is None and end_date is None
+            # TODO: warn about unexpected parameter schema
+            return extent
+        elif len(args) == 0 and isinstance(extent, PGNode):
             assert start_date is None and end_date is None
             # TODO: warn about unexpected parameter schema
             return extent

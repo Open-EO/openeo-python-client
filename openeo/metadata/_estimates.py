@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime
 import functools
+import json
 import logging
 import math
 import time
@@ -189,6 +190,99 @@ def _grid_from_gsd(gsd: float, crs: Any) -> Optional[_SpatialGrid]:
     return None
 
 
+_CQL2_COMPARISONS = {"eq": "=", "neq": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
+# Comparison with swapped operands (literal on the left side)
+_CQL2_SWAPPED = {"=": "=", "<>": "<>", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+
+
+class _UntranslatableError(ValueError):
+    pass
+
+
+def _property_predicate_to_cql2(name: str, flat_graph: Dict[str, dict]) -> dict:
+    """
+    Translate the (flat) process graph of an openEO property predicate (with parameter "value")
+    to a (Basic) CQL2-JSON expression, or raise `_UntranslatableError`.
+    """
+    prop = {"property": name}
+
+    def is_value(arg: Any) -> bool:
+        return isinstance(arg, dict) and arg.get("from_parameter") == "value" and len(arg) == 1
+
+    def literal(arg: Any) -> Any:
+        if isinstance(arg, (str, int, float, bool)):
+            return arg
+        raise _UntranslatableError(f"Unsupported literal {arg!r}")
+
+    def comparison(op: str, x: Any, y: Any) -> dict:
+        if is_value(x):
+            return {"op": op, "args": [prop, literal(y)]}
+        elif is_value(y):
+            return {"op": _CQL2_SWAPPED[op], "args": [prop, literal(x)]}
+        raise _UntranslatableError(f"Unsupported operands for {op!r}")
+
+    def translate(arg: Any) -> dict:
+        if not (isinstance(arg, dict) and set(arg.keys()) == {"from_node"}):
+            raise _UntranslatableError(f"Expected node reference, but got {arg!r}")
+        node = flat_graph[arg["from_node"]]
+        process_id = node.get("process_id")
+        args = node.get("arguments") or {}
+        if process_id in _CQL2_COMPARISONS:
+            if args.get("delta") is not None or args.get("case_sensitive", True) is not True:
+                raise _UntranslatableError(f"Unsupported arguments for {process_id!r}")
+            return comparison(_CQL2_COMPARISONS[process_id], args.get("x"), args.get("y"))
+        elif process_id == "between" and is_value(args.get("x")):
+            upper = "<" if args.get("exclude_max") else "<="
+            return {
+                "op": "and",
+                "args": [comparison(">=", args["x"], args.get("min")), comparison(upper, args["x"], args.get("max"))],
+            }
+        elif process_id == "array_contains" and is_value(args.get("value")) and isinstance(args.get("data"), list):
+            # Note: CQL2 "in" is an advanced comparison operator: use basic "or" of "=" comparisons instead.
+            options = [{"op": "=", "args": [prop, literal(v)]} for v in args["data"]]
+            if not options:
+                raise _UntranslatableError("Empty array_contains")
+            return options[0] if len(options) == 1 else {"op": "or", "args": options}
+        elif process_id in {"and", "or"}:
+            return {"op": process_id, "args": [translate(args.get("x")), translate(args.get("y"))]}
+        elif process_id == "not":
+            return {"op": "not", "args": [translate(args.get("x"))]}
+        raise _UntranslatableError(f"Unsupported process {process_id!r}")
+
+    result_ids = [node_id for node_id, node in flat_graph.items() if node.get("result")]
+    if len(result_ids) != 1:
+        raise _UntranslatableError("No single result node")
+    return translate({"from_node": result_ids[0]})
+
+
+def _cql2_filter_from_properties(properties: Any) -> Optional[dict]:
+    """
+    Best-effort translation of the ``properties`` argument of ``load_collection``/``load_stac``
+    (mapping of property name to predicate callback) to a (Basic) CQL2-JSON filter for STAC item search.
+
+    Property predicates that can not be translated are skipped:
+    because they are combined with AND, the resulting filter still matches a superset of the actual items
+    (e.g. only resulting in an over-estimation, like without any filtering).
+    """
+    if not isinstance(properties, dict):
+        return None
+    expressions = []
+    for name, predicate in properties.items():
+        try:
+            if isinstance(predicate, dict) and "process_graph" in predicate:
+                predicate = predicate["process_graph"]
+            if hasattr(predicate, "flat_graph"):
+                predicate = predicate.flat_graph()
+            if not isinstance(name, str) or not isinstance(predicate, dict):
+                raise _UntranslatableError(f"Unsupported predicate {predicate!r}")
+            expressions.append(_property_predicate_to_cql2(name, predicate))
+        except Exception as e:
+            _log.debug(f"Size estimation: skipping property filter on {name!r}: {e!r}")
+    if not expressions:
+        return None
+    return expressions[0] if len(expressions) == 1 else {"op": "and", "args": expressions}
+
+
 def _bounds_parts(bbox: BBoxDict) -> List[Bounds]:
     """Bounds of the (one or two, when crossing the antimeridian) rectangular parts of the bounding box"""
     # TODO: verify antimeridian support end-to-end (e.g. `filter_bbox` gives non-concrete extents for `west > east`,
@@ -332,6 +426,17 @@ class StacSizeEstimator:
         ]
         return next((link.get_absolute_href() for link in post_links), None)
 
+    def supports_cql2_filter(self) -> bool:
+        """Whether the STAC API explicitly advertises item search filtering with CQL2-JSON."""
+        collection = self.get_collection()
+        root_link = collection.get_root_link() if collection else None
+        root_url = root_link.get_absolute_href() if root_link else None
+        root_data = self._request_json("GET", root_url) if root_url else None
+        conforms_to = [c for c in (root_data or {}).get("conformsTo") or [] if isinstance(c, str)]
+        return any(c.endswith("item-search#filter") for c in conforms_to) and any(
+            c.endswith("/cql2-json") for c in conforms_to
+        )
+
     def _collection_gsd(self) -> Optional[float]:
         """Finest STAC `gsd` (nominal ground sample distance in meters) from the collection's `item_assets` or summaries."""
         collection = self.get_collection()
@@ -363,21 +468,31 @@ class StacSizeEstimator:
                 return grid
         return None
 
-    def _probe(self, bounds: Optional[Bounds], datetime: Optional[Interval]) -> Optional[_ProbeResult]:
+    def _probe(
+        self, bounds: Optional[Bounds], datetime: Optional[Interval], filter: Optional[dict] = None
+    ) -> Optional[_ProbeResult]:
         """
         Single capped item search request (so no paging through the full result set)
         to get the number of matching items and the native CRS of the data.
+
+        :param filter: (optional) CQL2-JSON filter on item properties (e.g. cloud cover),
+            only applied if the STAC API supports it.
         """
-        key = (bounds, datetime)
+        key = (bounds, datetime, json.dumps(filter, sort_keys=True) if filter else None)
         if key not in self._probe_cache:
-            self._probe_cache[key] = self._do_probe(bounds=bounds, datetime=datetime)
+            self._probe_cache[key] = self._do_probe(bounds=bounds, datetime=datetime, filter=filter)
         return self._probe_cache[key]
 
-    def _do_probe(self, *, bounds: Optional[Bounds], datetime: Optional[Interval]) -> Optional[_ProbeResult]:
+    def _do_probe(
+        self, *, bounds: Optional[Bounds], datetime: Optional[Interval], filter: Optional[dict] = None
+    ) -> Optional[_ProbeResult]:
         collection = self.get_collection()
         search_url = self.get_search_url()
         if not (collection and search_url):
             return None
+        if filter and not self.supports_cql2_filter():
+            _log.debug("Size estimation: STAC API does not advertise CQL2-JSON item search filtering: ignoring filter")
+            filter = None
         fields = [
             "properties.datetime",
             "properties.start_datetime",
@@ -391,8 +506,16 @@ class StacSizeEstimator:
             body["bbox"] = list(bounds)
         if datetime:
             body["datetime"] = "/".join(_rfc3339(d) for d in datetime)
+        if filter:
+            body["filter"] = filter
+            body["filter-lang"] = "cql2-json"
 
         data = self._request_json("POST", search_url, json=body)
+        if data is None and filter:
+            # E.g. property not queryable: fall back on unfiltered probe (over-estimation is better than nothing).
+            _log.debug("Size estimation: filtered probe failed: retrying without filter")
+            del body["filter"], body["filter-lang"]
+            data = self._request_json("POST", search_url, json=body)
         if data is None or not isinstance(data.get("features"), list):
             return None
         features = [f for f in data["features"] if isinstance(f, dict)]
@@ -416,7 +539,12 @@ class StacSizeEstimator:
 
     @_contain_errors
     def estimate_spatial_dimension_sizes(
-        self, *, bbox: BBoxDict, datetime: Optional[Interval] = None, fallback_grid: Optional[_SpatialGrid] = None
+        self,
+        *,
+        bbox: BBoxDict,
+        datetime: Optional[Interval] = None,
+        fallback_grid: Optional[_SpatialGrid] = None,
+        filter: Optional[dict] = None,
     ) -> Optional[Tuple[int, int]]:
         """
         Estimate the number of pixels along x and y of a bounding box (``west > east`` is allowed
@@ -424,11 +552,12 @@ class StacSizeEstimator:
 
         :param fallback_grid: grid to use when the probed items have no pixel grid info
             (e.g. from the openEO collection's dimension `step`).
+        :param filter: (optional) CQL2-JSON filter on item properties for the probe request.
         """
         if pyproj is None:
             return None
         bounds = _bbox_to_wgs84(bbox)
-        probe = self._probe(bounds, datetime) if bounds else None
+        probe = self._probe(bounds, datetime, filter) if bounds else None
         # Preferably use the actual pixel grid of the (first) matching item
         grid = (self._item_grid(probe) if probe else None) or fallback_grid
         if grid is None and probe and (crs := self._probe_crs(probe)) is not None and (gsd := self._collection_gsd()):
@@ -437,14 +566,22 @@ class StacSizeEstimator:
 
     @_contain_errors
     def estimate_temporal_dimension_size(
-        self, *, bbox: BBoxDict, datetime: Optional[Interval] = None, exclusive_end: Optional[str] = None
+        self,
+        *,
+        bbox: BBoxDict,
+        datetime: Optional[Interval] = None,
+        exclusive_end: Optional[str] = None,
+        filter: Optional[dict] = None,
     ) -> Optional[int]:
         """
         Estimate the number of observations (distinct days) for given bounding box and temporal interval,
         with a single (capped) item search request.
+
+        :param filter: (optional) CQL2-JSON filter on item properties (e.g. ``eo:cloud_cover``)
+            to only count matching observations (only applied if the STAC API supports it).
         """
         bounds = _bbox_to_wgs84(bbox)
-        probe = self._probe(bounds, datetime) if bounds else None
+        probe = self._probe(bounds, datetime, filter) if bounds else None
         if probe is None:
             return None
         page_size = len(probe.features)
@@ -507,7 +644,12 @@ def _bbox_from_spatial_extent(spatial_extent: Any) -> Optional[BBoxDict]:
 
 
 def with_estimated_dimension_sizes(
-    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None, temporal_extent: Any = None
+    metadata: CubeMetadata,
+    estimator: StacSizeEstimator,
+    *,
+    spatial_extent: Any = None,
+    temporal_extent: Any = None,
+    properties: Any = None,
 ) -> CubeMetadata:
     """
     Get cube metadata where the spatial and temporal dimensions (that do not have a size yet)
@@ -518,10 +660,17 @@ def with_estimated_dimension_sizes(
         as fallback when the extents of the spatial dimensions are not concrete
         (e.g. when they could not be filtered client-side because of a different CRS).
     :param temporal_extent: (optional) original load filter, with an exclusive end.
+    :param properties: (optional) original ``properties`` load filter (property name to predicate mapping),
+        to be translated (best-effort) to a CQL2 filter for the probe request,
+        e.g. to only count observations with limited ``eo:cloud_cover``.
     """
     try:
         return _with_estimated_dimension_sizes(
-            metadata, estimator, spatial_extent=spatial_extent, temporal_extent=temporal_extent
+            metadata,
+            estimator,
+            spatial_extent=spatial_extent,
+            temporal_extent=temporal_extent,
+            properties=properties,
         )
     except Exception as e:
         # Best-effort: never break `load_collection`/`load_stac` itself
@@ -530,7 +679,12 @@ def with_estimated_dimension_sizes(
 
 
 def _with_estimated_dimension_sizes(
-    metadata: CubeMetadata, estimator: StacSizeEstimator, *, spatial_extent: Any = None, temporal_extent: Any = None
+    metadata: CubeMetadata,
+    estimator: StacSizeEstimator,
+    *,
+    spatial_extent: Any = None,
+    temporal_extent: Any = None,
+    properties: Any = None,
 ) -> CubeMetadata:
     if not metadata._dimensions:
         return metadata
@@ -552,10 +706,13 @@ def _with_estimated_dimension_sizes(
     exclusive_end = (
         temporal_extent[1] if isinstance(temporal_extent, (list, tuple)) and len(temporal_extent) == 2 else None
     )
+    filter = _cql2_filter_from_properties(properties)
 
     @functools.lru_cache(maxsize=None)
     def spatial_sizes() -> Tuple[Optional[int], Optional[int]]:
-        sizes = estimator.estimate_spatial_dimension_sizes(bbox=bbox, datetime=datetime, fallback_grid=step_grid)
+        sizes = estimator.estimate_spatial_dimension_sizes(
+            bbox=bbox, datetime=datetime, fallback_grid=step_grid, filter=filter
+        )
         return sizes or (None, None)
 
     sizes: Dict[int, Any] = {id(d): 0 for d in [x, y, t] if d is not None and isinstance(d.extent, _EmptyExtent)}
@@ -571,7 +728,7 @@ def _with_estimated_dimension_sizes(
                 id(t),
                 _EstimatedSize(
                     lambda: estimator.estimate_temporal_dimension_size(
-                        bbox=bbox, datetime=datetime, exclusive_end=exclusive_end
+                        bbox=bbox, datetime=datetime, exclusive_end=exclusive_end, filter=filter
                     )
                 ),
             )

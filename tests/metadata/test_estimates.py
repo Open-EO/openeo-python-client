@@ -18,9 +18,12 @@ from openeo.metadata import (
 )
 from openeo.metadata._estimates import (
     StacSizeEstimator,
+    _cql2_filter_from_properties,
     _RequestFailure,
     with_estimated_dimension_sizes,
 )
+from openeo.rest.datacube import DataCube
+from openeo.rest.graph_building import collection_property
 from openeo.util import BBoxDict
 from openeo.utils.caching import SimpleDictCache
 
@@ -56,6 +59,16 @@ ROOT = {
         {"rel": "search", "href": SEARCH_URL, "method": "POST"},
     ],
 }
+ROOT_WITH_FILTER = {
+    **ROOT,
+    "conformsTo": [
+        "https://api.stacspec.org/v1.0.0/item-search",
+        "https://api.stacspec.org/v1.0.0-rc.2/item-search#filter",
+        "http://www.opengis.net/spec/cql2/1.0/conf/basic-cql2",
+        "http://www.opengis.net/spec/cql2/1.0/conf/cql2-json",
+    ],
+}
+CLOUD_FILTER = {"op": "<=", "args": [{"property": "eo:cloud_cover"}, 30]}
 
 
 def item(datetime="2024-01-10T10:00:00Z", crs="EPSG:32631", **asset_transforms) -> dict:
@@ -350,6 +363,136 @@ class TestStacSizeEstimator:
         # No requests after exhausting the time budget
         assert [r.url for r in stac.request_history] == [COLLECTION_URL]
 
+    def test_filter_supported(self, stac):
+        stac.get(ROOT_URL, json=ROOT_WITH_FILTER)
+        stac.post(SEARCH_URL, json={"features": [{}] * 3})
+        estimator = StacSizeEstimator(COLLECTION_URL)
+        assert estimator.estimate_temporal_dimension_size(bbox=bbox(), filter=CLOUD_FILTER) == 3
+        body = stac.last_request.json()
+        assert body["filter"] == CLOUD_FILTER
+        assert body["filter-lang"] == "cql2-json"
+        # Spatial estimate reuses the same (filtered) probe
+        estimator.estimate_spatial_dimension_sizes(bbox=bbox(), filter=CLOUD_FILTER)
+        assert [r.method for r in stac.request_history].count("POST") == 1
+        # Unfiltered probe is cached separately
+        estimator.estimate_temporal_dimension_size(bbox=bbox())
+        assert [r.method for r in stac.request_history].count("POST") == 2
+        assert "filter" not in stac.last_request.json()
+
+    def test_filter_not_supported(self, stac):
+        stac.post(SEARCH_URL, json={"features": [{}] * 3})
+        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox(), filter=CLOUD_FILTER) == 3
+        body = stac.last_request.json()
+        assert "filter" not in body and "filter-lang" not in body
+
+    def test_filter_failure_fallback(self, stac):
+        stac.get(ROOT_URL, json=ROOT_WITH_FILTER)
+
+        def search(request, context):
+            if "filter" in request.json():
+                context.status_code = 400
+                return {"code": "BadRequest", "description": "unknown property"}
+            return {"features": [{}] * 3}
+
+        stac.post(SEARCH_URL, json=search)
+        assert StacSizeEstimator(COLLECTION_URL).estimate_temporal_dimension_size(bbox=bbox(), filter=CLOUD_FILTER) == 3
+        assert [("filter" in r.json()) for r in stac.request_history if r.method == "POST"] == [True, False]
+
+
+def _properties(properties=None, **kwargs) -> dict:
+    """Build `properties` argument like `load_collection`/`load_stac` do."""
+    return DataCube._build_load_properties_argument(properties=properties, **kwargs)
+
+
+class TestCql2FilterFromProperties:
+    PROP = {"property": "eo:cloud_cover"}
+
+    @pytest.mark.parametrize(
+        ["properties", "expected"],
+        [
+            (None, None),
+            ({}, None),
+            (_properties(max_cloud_cover=30), CLOUD_FILTER),
+            (_properties(collection_property("eo:cloud_cover") < 30), {"op": "<", "args": [PROP, 30]}),
+            (_properties(collection_property("eo:cloud_cover") > 5), {"op": ">", "args": [PROP, 5]}),
+            (_properties({"eo:cloud_cover": lambda v: 30 >= v}), {"op": "<=", "args": [PROP, 30]}),
+            (
+                _properties({"eo:cloud_cover": lambda v: v.between(10, 50)}),
+                {"op": "and", "args": [{"op": ">=", "args": [PROP, 10]}, {"op": "<=", "args": [PROP, 50]}]},
+            ),
+            (
+                _properties({"eo:cloud_cover": lambda v: openeo.processes.and_(v >= 10, v < 50)}),
+                {"op": "and", "args": [{"op": ">=", "args": [PROP, 10]}, {"op": "<", "args": [PROP, 50]}]},
+            ),
+            (
+                _properties(collection_property("platform") == "sentinel-2a"),
+                {"op": "=", "args": [{"property": "platform"}, "sentinel-2a"]},
+            ),
+            (
+                _properties({"platform": lambda v: v != "sentinel-2c"}),
+                {"op": "<>", "args": [{"property": "platform"}, "sentinel-2c"]},
+            ),
+            (
+                _properties({"platform": lambda v: openeo.processes.array_contains(["S2A", "S2B"], v)}),
+                {
+                    "op": "or",
+                    "args": [
+                        {"op": "=", "args": [{"property": "platform"}, "S2A"]},
+                        {"op": "=", "args": [{"property": "platform"}, "S2B"]},
+                    ],
+                },
+            ),
+            (
+                _properties({"eo:cloud_cover": lambda v: openeo.processes.not_(v > 50)}),
+                {"op": "not", "args": [{"op": ">", "args": [PROP, 50]}]},
+            ),
+        ],
+    )
+    def test_translate(self, properties, expected):
+        assert _cql2_filter_from_properties(properties) == expected
+
+    def test_multiple_properties(self):
+        properties = _properties(
+            [collection_property("platform") == "S2B", collection_property("sat:relative_orbit") == 8],
+            max_cloud_cover=30,
+        )
+        assert _cql2_filter_from_properties(properties) == {
+            "op": "and",
+            "args": [
+                {"op": "=", "args": [{"property": "platform"}, "S2B"]},
+                {"op": "=", "args": [{"property": "sat:relative_orbit"}, 8]},
+                CLOUD_FILTER,
+            ],
+        }
+
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            lambda v: v.ln() < 3,
+            lambda v: v <= openeo.api.process.Parameter.number("max_cc", description="max"),
+            lambda v: openeo.processes.eq(v, "S2A", case_sensitive=False),
+            lambda v: openeo.processes.or_(v < 10, v.ln() > 3),
+        ],
+    )
+    def test_untranslatable_properties_are_skipped(self, predicate):
+        properties = _properties({"eo:cloud_cover": predicate, "platform": lambda v: v == "S2A"})
+        assert _cql2_filter_from_properties(properties) == {"op": "=", "args": [{"property": "platform"}, "S2A"]}
+        assert _cql2_filter_from_properties(_properties({"eo:cloud_cover": predicate})) is None
+
+    def test_from_json(self):
+        properties = {
+            "eo:cloud_cover": {
+                "process_graph": {
+                    "lte1": {
+                        "process_id": "lte",
+                        "arguments": {"x": {"from_parameter": "value"}, "y": 30},
+                        "result": True,
+                    }
+                }
+            }
+        }
+        assert _cql2_filter_from_properties(properties) == CLOUD_FILTER
+
 
 def test_collection_metadata_get_links():
     metadata = CollectionMetadata(
@@ -394,6 +537,15 @@ class TestWithEstimatedDimensionSizes:
         assert isinstance(x.size, _EstimatedSize) and isinstance(y.size, _EstimatedSize)
         assert 650 < x.size.value < 750
         assert str(metadata.temporal_dimension.size) == "≈12"
+
+    def test_properties_filter(self, stac):
+        stac.get(ROOT_URL, json=ROOT_WITH_FILTER)
+        stac.post(SEARCH_URL, json={"numberMatched": 4, "features": [{}] * 4})
+        metadata = with_estimated_dimension_sizes(
+            _metadata(), StacSizeEstimator(COLLECTION_URL), properties=_properties(max_cloud_cover=30)
+        )
+        assert metadata.temporal_dimension.size.value == 4
+        assert stac.last_request.json()["filter"] == CLOUD_FILTER
 
     def test_setup_failure(self, stac):
         metadata = _metadata()
@@ -690,3 +842,38 @@ class TestAcceptanceCases:
         x, y = cube.metadata.spatial_dimensions
         assert (x.size.value, y.size.value, cube.metadata.temporal_dimension.size.value) == (180, 65, 4)
         assert search.last_request.json()["datetime"] == "2025-12-01T00:00:00Z/2026-03-29T00:00:00Z"
+
+    @pytest.mark.parametrize("loader", ["load_collection", "load_stac"])
+    def test_max_cloud_cover(self, requests_mock, loader):
+        """Property filters (e.g. on cloud cover) are passed on to the probe: only count matching observations."""
+        requests_mock.get(ROOT_URL, json=ROOT_WITH_FILTER)
+        dimensions = {
+            "x": {"type": "spatial", "axis": "x", "extent": [0, 10], "reference_system": 4326},
+            "y": {"type": "spatial", "axis": "y", "extent": [50, 60], "reference_system": 4326},
+            "t": {"type": "temporal", "extent": ["2026-03-01", None]},
+        }
+        search = self._setup(
+            requests_mock,
+            cid="S2",
+            stac_collection=COLLECTION,
+            features=[item(datetime=f"2026-03-{d:02d}T10:00:00Z") for d in [5, 15]],
+            dimensions=dimensions,
+            bands=["B02"],
+        )
+        con = openeo.connect(self.OPENEO_URL)
+        temporal_extent = ["2026-03-01", "2026-04-01"]
+        if loader == "load_collection":
+            cube = con.load_collection(
+                "S2", spatial_extent=self.SPATIAL_EXTENT, temporal_extent=temporal_extent, max_cloud_cover=30
+            )
+        else:
+            with mock.patch("openeo.rest.datacube.metadata_from_stac", return_value=_metadata(temporal=temporal_extent)):
+                cube = con.load_stac(
+                    COLLECTION_URL,
+                    temporal_extent=temporal_extent,
+                    properties=[collection_property("eo:cloud_cover") <= 30],
+                )
+        assert cube.metadata.temporal_dimension.size.value == 2
+        assert search.call_count == 1
+        assert search.last_request.json()["filter"] == CLOUD_FILTER
+        assert search.last_request.json()["filter-lang"] == "cql2-json"
