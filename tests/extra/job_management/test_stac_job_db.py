@@ -231,6 +231,16 @@ class TestSTACAPIJobDatabase:
 
         assert not bulk_mock.called
 
+    @pytest.mark.parametrize("bad_id", ["b,c", "b/c"])
+    def test_initialize_from_df_item_id_with_forbidden_char(self, requests_mock, job_db_not_exists, bad_id):
+        bulk_mock = requests_mock.post(re.compile(r"http://fake-stac-api/collections.*"), json={})
+        df = pd.DataFrame({"item_id": ["a", bad_id], "x": [1, 2]})
+
+        with pytest.raises(ValueError, match=rf"item_id\(s\) must not contain ',' or '/': \['{bad_id}'\]"):
+            job_db_not_exists.initialize_from_df(df)
+
+        assert not bulk_mock.called
+
     def test_initialize_from_df_existing_append_colliding_item_ids(self, requests_mock):
         stac_api_url = "http://stacapi.test"
         dummy_stac_api = DummyStacApi(root_url=stac_api_url, requests_mock=requests_mock)
@@ -788,7 +798,6 @@ def test_run_jobs_basic(tmp_path, dummy_backend_foo, requests_mock, sleep_mock):
     }
 
 
-
 def test_process_threadworker_updates_from_separate_queries(tmp_path, requests_mock):
     """
     Thread worker results for rows that were obtained from different job db queries
@@ -824,3 +833,71 @@ def test_process_threadworker_updates_from_separate_queries(tmp_path, requests_m
     items = dummy_stac_api.items["collection-123"]
     assert items["item-a"]["properties"] == dirty_equals.IsPartialDict({"id": "job-a", "status": "queued"})
     assert items["item-b"]["properties"] == dirty_equals.IsPartialDict({"id": "job-b", "status": "start_failed"})
+
+
+def test_numeric_item_ids_are_string_row_labels(requests_mock):
+    """Integer item ids are stored as strings and come back as string row labels (#984)."""
+    dummy_stac_api = DummyStacApi(root_url="http://stacapi.test", requests_mock=requests_mock)
+    job_db = STACAPIJobDatabase(collection_id="collection-123", stac_root_url="http://stacapi.test")
+    job_db.initialize_from_df(pd.DataFrame({"item_id": [123, 456], "year": [2024, 2025]}))
+    assert set(dummy_stac_api.items["collection-123"].keys()) == {"123", "456"}
+
+    df = job_db.get_by_status(["not_started"])
+    assert sorted(df.index) == ["123", "456"]
+    assert df.loc["123", "year"] == 2024
+
+    # Both int and str lookups resolve to the same string row label
+    assert list(job_db.get_by_indices([456]).index) == ["456"]
+    assert list(job_db.get_by_indices(["456"]).index) == ["456"]
+
+
+def test_process_threadworker_updates_unknown_item_id(tmp_path, requests_mock):
+    """A task result for an item id that is not in the job db must not create a new item."""
+    dummy_stac_api = DummyStacApi(root_url="http://stacapi.test", requests_mock=requests_mock)
+    dummy_stac_api.predefine_item(
+        collection_id="collection-123",
+        item=_pystac_item(id="item-a", properties={"id": "job-a", "status": "queued_for_start"}),
+    )
+    job_db = STACAPIJobDatabase(collection_id="collection-123", stac_root_url="http://stacapi.test")
+
+    worker_pool = MagicMock()
+    worker_pool.process_futures.return_value = (
+        [
+            _TaskResult(job_id="job-a", df_idx="item-a", db_update={"status": "queued"}),
+            _TaskResult(job_id="job-x", df_idx="item-unknown", db_update={"status": "queued"}),
+        ],
+        {},
+    )
+    job_manager = MultiBackendJobManager(root_dir=tmp_path)
+    job_manager._process_threadworker_updates(worker_pool=worker_pool, job_db=job_db, stats={})
+
+    items = dummy_stac_api.items["collection-123"]
+    assert set(items.keys()) == {"item-a"}
+    assert items["item-a"]["properties"] == dirty_equals.IsPartialDict({"id": "job-a", "status": "queued"})
+
+
+def test_run_jobs_callback_row_name_is_item_id(tmp_path, dummy_backend_foo, requests_mock, sleep_mock):
+    """With the STAC job db, the row passed to `on_job_done` is labeled by its STAC item id (#984). rowname is now overwritten to item_id"""
+    done_rows = []
+
+    class JobManager(MultiBackendJobManager):
+        def on_job_done(self, job, row):
+            done_rows.append((row.name, row["item_id"], job.job_id))
+
+    job_manager = JobManager(root_dir=tmp_path, poll_sleep=2)
+    job_manager.add_backend("foo", connection=dummy_backend_foo.connection)
+
+    DummyStacApi(root_url="http://stacapi.test", requests_mock=requests_mock)
+    job_db = STACAPIJobDatabase(collection_id="collection-123", stac_root_url="http://stacapi.test")
+    job_db.initialize_from_df(pd.DataFrame({"item_id": ["item-2024", "item-2025"], "year": [2024, 2025]}))
+
+    def create_job(row, connection, **kwargs):
+        pg = {"dummy1": {"process_id": "dummy", "arguments": {"year": int(row["year"])}, "result": True}}
+        return connection.create_job(pg)
+
+    job_manager.run_jobs(job_db=job_db, start_job=create_job)
+
+    assert sorted(done_rows) == [
+        ("item-2024", "item-2024", dirty_equals.IsStr),
+        ("item-2025", "item-2025", dirty_equals.IsStr),
+    ]

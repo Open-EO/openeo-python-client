@@ -106,7 +106,7 @@ class STACAPIJobDatabase(JobDatabaseInterface):
             elif on_exists == "append":
                 existing_df = self.get_by_status([])
                 df = self._normalize_df(df)
-                self._check_unique_item_ids(df)
+                self._check_item_ids(df)
                 collisions = df["item_id"][df["item_id"].isin(existing_df["item_id"])]
                 if not collisions.empty:
                     raise ValueError(
@@ -121,19 +121,24 @@ class STACAPIJobDatabase(JobDatabaseInterface):
                 raise ValueError(f"Invalid on_exists={on_exists!r}")
 
         df = self._normalize_df(df)
-        self._check_unique_item_ids(df)
+        self._check_item_ids(df)
         self.persist(df)
         # Return self to allow chaining with constructor.
         return self
 
     @staticmethod
-    def _check_unique_item_ids(df: pd.DataFrame):
+    def _check_item_ids(df: pd.DataFrame):
         duplicates = df["item_id"][df["item_id"].duplicated()].unique()
         if len(duplicates) > 0:
             raise ValueError(
                 f"Duplicate item_id(s) in dataframe: {duplicates.tolist()[:10]}."
                 " Set an explicit, unique 'item_id' column (or a unique index) on the dataframe."
             )
+        # STAC item search (GET) sends ids as a comma-separated list: a comma would split an id.
+        # A slash breaks item URL paths (`/collections/{collection_id}/items/{item_id}`).
+        forbidden = df["item_id"][df["item_id"].str.contains(r"[,/]", regex=True)]
+        if not forbidden.empty:
+            raise ValueError(f"item_id(s) must not contain ',' or '/': {forbidden.tolist()[:10]}.")
 
     def series_from(self, item: pystac.Item) -> pd.Series:
         """
