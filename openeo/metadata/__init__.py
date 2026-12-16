@@ -1435,6 +1435,10 @@ class _StacMetadataParser:
         Note that "item_assets" in STAC is a mapping, which means that the
         band order might be ill-defined.
         """
-        self._log("Deriving band listing from unordered `item_assets`")
+        self._log(
+            "Deriving band listing from unordered `item_assets` "
+            f"(asset keys: {list(item_assets)}). "
+            "Make sure to explicitly filter on bands to ensure consistent loading."
+        )
         # TODO: filter on asset roles?
         return _BandList.merge(self._bands_from_item_asset_definition(a) for a in item_assets.values())
