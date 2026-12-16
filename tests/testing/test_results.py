@@ -1,6 +1,7 @@
 import contextlib
 import json
 import re
+import tracemalloc
 from pathlib import Path
 from typing import List, Optional, Union
 
@@ -8,11 +9,15 @@ import dirty_equals
 import numpy
 import pytest
 import xarray
+from xarray.backends.file_manager import FILE_CACHE
 
+import openeo.testing.results
 from openeo.rest.job import DEFAULT_JOB_RESULTS_FILENAME
 from openeo.testing.results import (
     _compare_xarray_dataarray,
+    _compare_xarray_datasets,
     _DerivedFrom,
+    _iter_blocks,
     _ProductRef,
     assert_job_results_allclose,
     assert_xarray_dataarray_allclose,
@@ -227,6 +232,156 @@ class TestCompareXarray:
 
         # With enough pixel tolerance, the nodata mismatch (and the corresponding value mismatch) is ignored.
         assert _compare_xarray_dataarray(actual, expected, rtol=0, atol=0, pixel_tolerance=50) == []
+
+    @pytest.mark.parametrize("block_size", [1, 7, 50, 1000])
+    @pytest.mark.parametrize("pixel_tolerance", [0, 5, 10])
+    @pytest.mark.parametrize("dims", [("t", "y", "x"), ("y", "x", "t"), ("t", "a", "b")])
+    def test_blockwise_comparison(self, monkeypatch, caplog, block_size, pixel_tolerance, dims):
+        """Comparing block by block (to bound memory usage) should give the same results as a single block."""
+        rng = numpy.random.default_rng(42)
+        expected = xarray.DataArray(
+            rng.uniform(0, 10, size=(2, 9, 8)),
+            dims=["t", "y", "x"],
+            coords={"t": [0, 1], "y": numpy.arange(9) * 10.0, "x": numpy.arange(8) * 10.0},
+        )
+        actual = expected.copy(deep=True)
+        actual[0, 2:5, 3:6] += 1
+        actual[1, 6, 1] = numpy.nan
+        expected[1, 0, 0] = numpy.nan
+        rename = dict(zip(["t", "y", "x"], dims))
+        actual = actual.rename(rename).transpose(*dims)
+        expected = expected.rename(rename).transpose(*dims)
+
+        def compare() -> tuple:
+            caplog.clear()
+            issues = _compare_xarray_dataarray(actual=actual, expected=expected, pixel_tolerance=pixel_tolerance)
+            # The xarray "not close" message only covers the first block with differences.
+            issues = [
+                "<not close>" if i.startswith("Left and right DataArray objects are not close") else i for i in issues
+            ]
+            return issues, caplog.messages
+
+        reference = compare()
+        if pixel_tolerance < 10:
+            assert reference[0] != []
+        monkeypatch.setattr(openeo.testing.results, "_COMPARE_BLOCK_SIZE", block_size)
+        assert compare() == reference
+
+    def test_blockwise_comparison_memory_usage(self, monkeypatch):
+        expected = xarray.DataArray(
+            numpy.zeros((1000, 1000), dtype="uint8"),
+            dims=["y", "x"],
+            coords={"y": numpy.arange(1000), "x": numpy.arange(1000)},
+        )
+        actual = xarray.full_like(expected, 1)
+        monkeypatch.setattr(openeo.testing.results, "_COMPARE_BLOCK_SIZE", 10_000)
+        tracemalloc.start()
+        try:
+            issues = _compare_xarray_dataarray(actual=actual, expected=expected)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert issues == [
+            dirty_equals.IsStr(regex=r"Left and right DataArray objects are not close.*", regex_flags=re.DOTALL),
+            ": value difference exceeds tolerance (rtol 1e-06, atol 1e-06), min:1.0, max: 1.0, mean: 1.0, var: 0.0",
+            ": differing pixels: 1000000/1000000 (100.0%), bbox ((0, 0), (999, 999)) - 100.0% of the area",
+        ]
+        # A single full size float64 copy of the data would already take 8MB.
+        assert peak < 4_000_000
+
+    def test_blockwise_comparison_geotiff(self, tmp_path, monkeypatch):
+        pytest.importorskip("rioxarray")
+        for name, value in [("expected", 0), ("actual", 1)]:
+            data = xarray.DataArray(
+                numpy.full((1, 1000, 1000), value, dtype="uint8"),
+                dims=["band", "y", "x"],
+                coords={"band": [1], "y": numpy.arange(0, -10000, -10.0), "x": numpy.arange(0, 10000, 10.0)},
+            )
+            if name == "actual":
+                data[0, :200, :] = 0
+            data.rio.write_crs("EPSG:32631", inplace=True)
+            data.rio.to_raster(tmp_path / f"{name}.tif")
+
+        # Warm up (first use of xarray backends involves imports and other memory allocations)
+        openeo.testing.results._load_rioxarray_geotiff(tmp_path / "expected.tif").close()
+        monkeypatch.setattr(openeo.testing.results, "_COMPARE_BLOCK_SIZE", 40_000)
+        open_files = len(FILE_CACHE)
+        tracemalloc.start()
+        try:
+            issues = _compare_xarray_dataarray(actual=tmp_path / "actual.tif", expected=tmp_path / "expected.tif")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert issues == [
+            dirty_equals.IsStr(regex=r"Left and right DataArray objects are not close.*", regex_flags=re.DOTALL),
+            "band 1: value difference exceeds tolerance (rtol 1e-06, atol 1e-06), min:1.0, max: 1.0, mean: 1.0, var: 0.0",
+            "band 1: differing pixels: 800000/1000000 (80.0%), bbox ((0.0, -9990.0), (9990.0, -2000.0)) - 80.0% of the area",
+        ]
+        # GeoTIFF data should be read block by block (a single full size float64 copy would take 8MB).
+        assert peak < 4_000_000
+        # Files should be closed after comparison
+        assert len(FILE_CACHE) <= open_files
+
+    def test_blockwise_comparison_netcdf(self, tmp_path, monkeypatch):
+        for name, value in [("expected", 0), ("actual", 1)]:
+            data = numpy.full((2, 1000, 400), value, dtype="uint8")
+            if name == "actual":
+                data[1, :200, :] = 0
+            xarray.Dataset(
+                {"b1": (("t", "y", "x"), data), "b2": (("t", "y", "x"), numpy.zeros_like(data))},
+                coords={"t": [0, 1], "y": numpy.arange(0, -10000, -10.0), "x": numpy.arange(0, 4000, 10.0)},
+            ).to_netcdf(tmp_path / f"{name}.nc")
+
+        # Warm up (first use of xarray backends involves imports and other memory allocations)
+        xarray.open_dataset(tmp_path / "expected.nc").close()
+        monkeypatch.setattr(openeo.testing.results, "_COMPARE_BLOCK_SIZE", 40_000)
+        open_files = len(FILE_CACHE)
+        tracemalloc.start()
+        try:
+            issues = _compare_xarray_datasets(actual=tmp_path / "actual.nc", expected=tmp_path / "expected.nc")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert issues == [
+            "Issues for variable 'b1':",
+            dirty_equals.IsStr(regex=r"Left and right DataArray objects are not close.*", regex_flags=re.DOTALL),
+            "b1: t 0: value difference exceeds tolerance (rtol 1e-06, atol 1e-06), min:1.0, max: 1.0, mean: 1.0, var: 0.0",
+            "b1: t 0: differing pixels: 400000/400000 (100.0%), bbox ((0.0, -9990.0), (3990.0, 0.0)) - 100.0% of the area",
+            "b1: t 1: value difference exceeds tolerance (rtol 1e-06, atol 1e-06), min:1.0, max: 1.0, mean: 1.0, var: 0.0",
+            "b1: t 1: differing pixels: 320000/400000 (80.0%), bbox ((0.0, -9990.0), (3990.0, -2000.0)) - 80.0% of the area",
+        ]
+        # NetCDF data should be read block by block (a single full size float64 copy of a variable would take 6.4MB).
+        assert peak < 4_000_000
+        # Files should be closed after comparison
+        assert len(FILE_CACHE) <= open_files
+
+    @pytest.mark.parametrize(
+        ["dims", "max_size", "expected"],
+        [
+            (("t", "y", "x"), 1000, [({}, (3, 10, 8))]),
+            (("t", "y", "x"), 160, [({"t": 0}, (2, 10, 8)), ({"t": 2}, (1, 10, 8))]),
+            (
+                ("t", "y", "x"),
+                40,
+                [({"t": t, "y": y}, (1, 5, 8)) for t in range(3) for y in [0, 5]],
+            ),
+            (
+                ("y", "t", "x"),
+                50,
+                [({"t": t, "y": y}, (n, 1, 8)) for t in range(3) for (y, n) in [(0, 6), (6, 4)]],
+            ),
+            (("a", "b", "c"), 40, [({"a": a, "c": c}, (1, 10, 4)) for a in range(3) for c in [0, 4]]),
+        ],
+    )
+    def test_iter_blocks(self, dims, max_size, expected):
+        sizes = {"t": 3, "a": 3, "y": 10, "b": 10, "x": 8, "c": 8}
+        shape = tuple(sizes[d] for d in dims)
+        data = xarray.DataArray(numpy.arange(numpy.prod(shape)).reshape(shape), dims=dims)
+        blocks = list(_iter_blocks(data, data + 1, max_size=max_size))
+        assert [(offsets, a.shape) for offsets, (a, b) in blocks] == expected
+        # Blocks cover the whole data exactly once
+        assert sorted(v for _, (a, b) in blocks for v in a.values.ravel()) == list(range(data.size))
+        assert all((b == a + 1).all() for _, (a, b) in blocks)
 
 
 
