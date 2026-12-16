@@ -2724,6 +2724,22 @@ class TestStacMetadataParser:
                 [None, "B02", "B04"],
                 ["Deriving band listing from unordered `item_assets`"],
             ),
+            (
+                # STAC 1.0 Collection without band metadata: fall back on data asset keys (#999)
+                StacDummyBuilder.collection(
+                    stac_version="1.0.0",
+                    stac_extensions=[
+                        "https://stac-extensions.github.io/item-assets/v1.0.0/schema.json",
+                    ],
+                    item_assets={
+                        "vv": {"type": "image/tiff", "roles": ["data"]},
+                        "vh": {"type": "image/tiff", "roles": ["data"]},
+                        "thumbnail": {"type": "image/png", "roles": ["thumbnail"]},
+                    },
+                ),
+                ["vv", "vh"],
+                ["Deriving band listing from unordered `item_assets`"],
+            ),
         ],
     )
     def test_bands_from_stac_collection_with_item_assets(

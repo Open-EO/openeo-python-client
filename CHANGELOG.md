@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 ### Fixed
+- Fall back on data-role `item_assets` keys as band names when a STAC collection has no band metadata, avoiding a spurious "unknown bands" warning in `load_stac`. ([#999](https://github.com/Open-EO/openeo-python-client/issues/999))
 
 
 ## [0.55.1] - 2026-12-03
