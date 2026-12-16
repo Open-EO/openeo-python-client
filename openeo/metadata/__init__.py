@@ -1435,4 +1435,11 @@ class _StacMetadataParser:
         """
         self._warn("Deriving band listing from unordered `item_assets`")
         # TODO: filter on asset roles?
-        return _BandList.merge(self._bands_from_item_asset_definition(a) for a in item_assets.values())
+        bands = _BandList.merge(self._bands_from_item_asset_definition(a) for a in item_assets.values())
+        if not bands:
+            # No band metadata (e.g. STAC 1.0 without "eo" extension):
+            # fall back on the keys of the data assets.
+            bands = _BandList(
+                Band(name=key) for key, asset in item_assets.items() if "data" in (asset.properties.get("roles") or [])
+            )
+        return bands
