@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Jupyter rendering of cube metadata now shows estimated sizes (`≈`) of the spatial and temporal dimensions, based on STAC metadata and a quick STAC API search (`load_stac`, and `load_collection` with a `derived_from` link). This is an initial, best-effort implementation: estimates may deviate or be missing. ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
 
+- Allow `Connection.load_stac_from_job()` to require or avoid canonical result links. ([#634](https://github.com/Open-EO/openeo-python-client/issues/634))
+
 ### Changed
 
 - `DataCube.add_dimension()` now infers the dimension type from common dimension names when `type` is not specified: "x", "y" and "z" are spatial, "t", "time" and "temporal" are temporal, "bands" is a band dimension and "geometry" a geometry dimension. Previously such dimensions were silently added as type "other". An explicitly given `type` (including `None` or "other") still takes precedence ([#796](https://github.com/Open-EO/openeo-python-client/issues/796)).
