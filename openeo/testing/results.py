@@ -9,10 +9,11 @@ import re
 import tempfile
 import urllib.parse
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Iterable, List, NamedTuple, Optional, Union
 
 import numpy
 import requests
+import shapely
 import xarray
 import xarray.testing
 from xarray import DataArray
@@ -28,10 +29,10 @@ _log = logging.getLogger(__name__)
 
 _DEFAULT_RTOL = 1e-6
 _DEFAULT_ATOL = 1e-6
+_DEFAULT_GEOM_ATOL = 1e-6
 _DEFAULT_PIXELTOL = 0.0
 
 _PANDAS_UNNAMED_INDEX_COLUMN = re.compile(r"__index_level_\d+__")
-_PYARROW_MAX_REPORTED_ROWS = 5
 
 # https://paulbourke.net/dataformats/asciiart
 DEFAULT_GRAYSCALE_70_CHARACTERS = r"$@B%8&WM#*oahkbdpqwmZO0QLCJUYXzcvunxrjft/\|()1{}[]?-_+~<>i!lI;:,\"^`'. "[::-1]
@@ -698,11 +699,11 @@ def _compare_pyarrow_geometries(
     expected: "pyarrow.Table",
     *,
     columns: List[str],
-    atol: float,
+    geom_atol: float,
 ) -> List[str]:
     """
     Compare geometry columns (CRS and values) of two row-aligned tables.
-    Geometries are equal if their Hausdorff distance is at most ``atol`` (in units of the CRS).
+    Geometries are equal if their Hausdorff distance is at most ``geom_atol`` (in units of the CRS).
     Columns with identical Arrow data and identical declared CRS are skipped without decoding.
     """
     actual_geo, expected_geo = map(_pyarrow_geo_columns_metadata, (actual, expected))
@@ -721,8 +722,6 @@ def _compare_pyarrow_geometries(
     if not to_decode:
         return []
 
-    import shapely
-
     actual_gdf, expected_gdf = (_pyarrow_decode_geometry(table, to_decode) for table in (actual, expected))
     issues = []
     for col in to_decode:
@@ -736,16 +735,29 @@ def _compare_pyarrow_geometries(
                 f"{repr_truncate(str(expected_geometry.crs), width=200)}"
             )
 
-        # Geometry values: within ``atol`` of each other, per row.
+        # Geometry values: within ``geom_atol`` of each other, per row.
         # Hausdorff distance is robust against differences in vertex count, ring start, ring orientation
-        # and part order, so no normalization is needed. It is NaN when either geometry is null.
-        distances = shapely.hausdorff_distance(actual_geometry.to_numpy(), expected_geometry.to_numpy())
-        both_null = actual_geometry.isna().to_numpy() & expected_geometry.isna().to_numpy()
-        close = (distances <= atol) | both_null  # null == null; null vs non-null stays a mismatch
+        # and part order, so no normalization is needed. It is NaN for null and empty geometries.
+        actual_values = actual_geometry.to_numpy()
+        expected_values = expected_geometry.to_numpy()
+        distances = shapely.hausdorff_distance(actual_values, expected_values)
+        actual_null = actual_geometry.isna().to_numpy()
+        expected_null = expected_geometry.isna().to_numpy()
+        both_null = actual_null & expected_null
+        both_empty = actual_geometry.is_empty.to_numpy() & expected_geometry.is_empty.to_numpy()
+        actual_types = actual_geometry.geom_type.to_numpy()
+        expected_types = expected_geometry.geom_type.to_numpy()
+        same_type = actual_types == expected_types
+        close = both_null | ((distances <= geom_atol) | both_empty) & same_type
         if not close.all():
+            first = int(numpy.flatnonzero(~close)[0])
+            actual_type = None if actual_null[first] else actual_types[first]
+            expected_type = None if expected_null[first] else expected_types[first]
             issues.append(
-                f"Column {col!r}: geometry difference exceeds tolerance (atol {atol}): "
-                f"{numpy.count_nonzero(~close)} differing row(s)"
+                f"Column {col!r}: geometry difference exceeds tolerance (geometric atol {geom_atol}): "
+                f"{numpy.count_nonzero(~close)} differing row(s); "
+                f"first difference: row index {first}, Hausdorff distance={distances[first]:.6g}, "
+                f"actual type={actual_type!r}, expected type={expected_type!r}"
             )
     return issues
 
@@ -756,6 +768,7 @@ def _compare_pyarrow_table(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
+    geom_atol: float = _DEFAULT_GEOM_ATOL,
 ) -> List[str]:
     """
     Compare PyArrow tables (or paths to (Geo)Parquet or CSV files)
@@ -778,7 +791,7 @@ def _compare_pyarrow_table(
       float columns (also int vs float) with ``rtol`` and ``atol`` (null and NaN are both "missing"),
       all other columns (integers, strings, nested values like lists and structs, ...) for exact equality.
     - Geometry columns (decoded with geopandas): the CRS must be equal (axis order is ignored),
-      geometries are equal if their Hausdorff distance is at most ``atol`` (in units of the CRS),
+      geometries are equal if their Hausdorff distance is at most ``geom_atol`` (in units of the CRS),
       so differences in vertex count, vertex order or part order are ignored.
 
     :return: list of issues (empty if no issues)
@@ -800,7 +813,9 @@ def _compare_pyarrow_table(
     # Compare non-geometry columns
     issues = _compare_pyarrow_values(actual, expected, columns=value_cols, rtol=rtol, atol=atol)
     # Compare geometry columns
-    issues.extend(_compare_pyarrow_geometries(actual, expected, columns=geometry_columns, atol=atol))
+    issues.extend(
+        _compare_pyarrow_geometries(actual, expected, columns=geometry_columns, geom_atol=geom_atol)
+    )
     return issues
 
 
@@ -810,6 +825,7 @@ def assert_pyarrow_table_allclose(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
+    geom_atol: float = _DEFAULT_GEOM_ATOL,
 ):
     """
     Assert that two PyArrow ``Table`` instances are equal (with tolerance).
@@ -817,7 +833,8 @@ def assert_pyarrow_table_allclose(
     :param actual: actual data, provided as PyArrow Table object or path to (Geo)Parquet or CSV file.
     :param expected: expected or reference data, provided as PyArrow Table object or path to (Geo)Parquet or CSV file.
     :param rtol: relative tolerance
-    :param atol: absolute tolerance
+    :param atol: absolute tolerance for non-geometry values
+    :param geom_atol: absolute tolerance for geometry distances, in CRS units
     :raises AssertionError: if not equal within the given tolerance
 
     .. versionadded:: 0.56.0
@@ -825,7 +842,9 @@ def assert_pyarrow_table_allclose(
     .. warning::
         This function is experimental and subject to change.
     """
-    issues = _compare_pyarrow_table(actual=actual, expected=expected, rtol=rtol, atol=atol)
+    issues = _compare_pyarrow_table(
+        actual=actual, expected=expected, rtol=rtol, atol=atol, geom_atol=geom_atol
+    )
     if issues:
         raise AssertionError("\n".join(issues))
 
@@ -860,6 +879,7 @@ def _compare_job_results(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
+    geom_atol: float = _DEFAULT_GEOM_ATOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
     tmp_path: Optional[Path] = None,
 ) -> List[str]:
@@ -901,7 +921,9 @@ def _compare_job_results(
             )
         elif suffix in {".parquet", ".geoparquet", ".pq", ".gpq", ".csv"}:
             label = "file"
-            issues = _compare_pyarrow_table(actual=actual_path, expected=expected_path, rtol=rtol, atol=atol)
+            issues = _compare_pyarrow_table(
+                actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, geom_atol=geom_atol
+            )
         else:
             _log.warning(f"Unhandled job result asset {filename!r}")
             continue
@@ -1051,6 +1073,7 @@ def assert_job_results_allclose(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
+    geom_atol: float = _DEFAULT_GEOM_ATOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
     tmp_path: Optional[Path] = None,
 ):
@@ -1062,7 +1085,8 @@ def assert_job_results_allclose(
     :param expected: expected job results, provided as :py:class:`~openeo.rest.job.BatchJob` object,
         :py:meth:`~openeo.rest.job.JobResults` object or path to directory with downloaded assets.
     :param rtol: relative tolerance
-    :param atol: absolute tolerance
+    :param atol: absolute tolerance for non-geometry values and raster data
+    :param geom_atol: absolute tolerance for geometry distances, in CRS units
     :param pixel_tolerance: maximum fraction of pixels (in percent)
         that is allowed to be significantly different (considering ``atol`` and ``rtol``)
     :param tmp_path: root temp path to download results if needed.
@@ -1078,7 +1102,7 @@ def assert_job_results_allclose(
         This function is experimental and subject to change.
     """
     issues = _compare_job_results(
-        actual, expected, rtol=rtol, atol=atol, pixel_tolerance=pixel_tolerance, tmp_path=tmp_path
+        actual, expected, rtol=rtol, atol=atol, geom_atol=geom_atol, pixel_tolerance=pixel_tolerance, tmp_path=tmp_path
     )
     if issues:
         raise AssertionError("\n".join(issues))
