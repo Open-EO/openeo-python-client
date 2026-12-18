@@ -11,6 +11,7 @@ import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, List, NamedTuple, Optional, Union
 
+import geopandas
 import numpy
 import requests
 import shapely
@@ -480,10 +481,6 @@ def _pyarrow_decode_geometry(table: "pyarrow.Table", columns: List[str]):
     Decode the given GeoParquet geometry columns (whatever their encoding) to a GeoDataFrame, with geopandas.
     Only these columns are decoded: all other columns stay in Arrow.
     """
-    try:
-        import geopandas
-    except ImportError as e:
-        raise ImportError("This feature requires 'geopandas' as optional dependency.") from e
     import pyarrow.parquet
 
     geo = json.loads(table.schema.metadata[b"geo"])
