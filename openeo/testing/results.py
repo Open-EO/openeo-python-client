@@ -671,18 +671,23 @@ def _compare_pyarrow_values(
             expected_values = expected_col.cast("float64").to_numpy()
             close = numpy.isclose(actual_values, expected_values, rtol=rtol, atol=atol, equal_nan=True)
             message = f"value difference exceeds tolerance (rtol {rtol}, atol {atol})"
+            with numpy.errstate(invalid="ignore"):
+                diff = numpy.abs(actual_values - expected_values)[~close]
+            diff = diff[~numpy.isnan(diff)]
+            stats = f"; max abs diff: {diff.max():.6g}, mean abs diff: {diff.mean():.6g}" if diff.size else ""
         else:
             # Compare as plain Python values: this works for any type, also when the Arrow types differ
             # (e.g. int32 vs int64, or dictionary encoded vs not).
             pairs = zip(actual_col.to_pylist(), expected_col.to_pylist())
             close = numpy.fromiter((a == e for a, e in pairs), dtype=bool, count=len(actual_col))
             message = "value difference"
+            stats = ""
 
         if not close.all():
             # Report all differing rows, highlighting the first mismatch.
             first = int(numpy.flatnonzero(~close)[0])
             issues.append(
-                f"Column {col!r}: {message}: {numpy.count_nonzero(~close)} differing row(s);"
+                f"Column {col!r}: {message}: {numpy.count_nonzero(~close)} differing row(s){stats};"
                 f" first difference: actual={actual_col[first].as_py()!r}, expected={expected_col[first].as_py()!r}"
             )
     return issues

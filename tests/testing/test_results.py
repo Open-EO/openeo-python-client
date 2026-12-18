@@ -253,9 +253,14 @@ def make_geoparquet_table(
 
 
 def expected_value_issue(column: str, actual, expected, tol: str = "rtol 1e-06, atol 1e-06") -> str:
+    try:
+        diff = abs(actual - expected)
+    except TypeError:
+        diff = float("nan")
+    stats = "" if diff != diff else f"; max abs diff: {diff:.6g}, mean abs diff: {diff:.6g}"
     return (
         f"Column {column!r}: value difference exceeds tolerance ({tol}):"
-        f" 1 differing row(s); first difference: actual={actual!r}, expected={expected!r}"
+        f" 1 differing row(s){stats}; first difference: actual={actual!r}, expected={expected!r}"
     )
 
 
@@ -741,7 +746,7 @@ class TestAssertPyarrowTable:
                 [11.0, 20.0],
                 {},
                 "Column 'area': value difference exceeds tolerance (rtol 1e-06, atol 1e-06):"
-                " 1 differing row(s); first difference: actual=11.0, expected=10.0",
+                " 1 differing row(s); max abs diff: 1, mean abs diff: 1; first difference: actual=11.0, expected=10.0",
                 id="outside",
             ),
             pytest.param([11.0, 20.0], {"atol": 2}, None, id="atol-inside"),
