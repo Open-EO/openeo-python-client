@@ -2,9 +2,14 @@ import pytest
 
 from openeo.api.process import Parameter, schema_supports
 
+# Tests that check the fallback to the parameter name when no description is given:
+# that fallback warns by design.
+_name_as_description = pytest.mark.filterwarnings("ignore:Parameter without description:UserWarning")
+
 
 def test_parameter_defaults():
-    p = Parameter(name="x")
+    with pytest.warns(UserWarning, match="Parameter without description: using name as description"):
+        p = Parameter(name="x")
     assert p.to_dict() == {"name": "x", "description": "x", "schema": {}}
 
 
@@ -49,6 +54,7 @@ def test_parameter_raster_cube():
     }
 
 
+@_name_as_description
 def test_parameter_string():
     assert Parameter.string("color").to_dict() == {
         "name": "color", "description": "color", "schema": {"type": "string"}
@@ -61,6 +67,7 @@ def test_parameter_string():
     }
 
 
+@_name_as_description
 def test_parameter_string_subtype():
     assert Parameter.string("cid", subtype="collection-id").to_dict() == {
         "name": "cid",
@@ -69,6 +76,7 @@ def test_parameter_string_subtype():
     }
 
 
+@_name_as_description
 def test_parameter_string_format():
     assert Parameter.string("date", subtype="date", format="date").to_dict() == {
         "name": "date",
@@ -77,6 +85,7 @@ def test_parameter_string_format():
     }
 
 
+@_name_as_description
 def test_parameter_integer():
     assert Parameter.integer("iterations").to_dict() == {
         "name": "iterations", "description": "iterations", "schema": {"type": "integer"}
@@ -89,6 +98,7 @@ def test_parameter_integer():
     }
 
 
+@_name_as_description
 def test_parameter_number():
     assert Parameter.number("iterations").to_dict() == {
         "name": "iterations", "description": "iterations", "schema": {"type": "number"}
@@ -102,6 +112,7 @@ def test_parameter_number():
     }
 
 
+@_name_as_description
 def test_parameter_array():
     assert Parameter.array("bands").to_dict() == {
         "name": "bands", "description": "bands", "schema": {"type": "array"}
@@ -125,6 +136,7 @@ def test_parameter_array():
     }
 
 
+@_name_as_description
 def test_parameter_object():
     assert Parameter.object("bbox").to_dict() == {"name": "bbox", "description": "bbox", "schema": {"type": "object"}}
     assert Parameter.object("bbox", description="Spatial").to_dict() == {
@@ -146,6 +158,7 @@ def test_parameter_object():
     }
 
 
+@_name_as_description
 @pytest.mark.parametrize(["kwargs", "expected"], [
     ({"name": "x"}, {"name": "x", "description": "x", "schema": {}}),
     (
@@ -294,7 +307,7 @@ def test_schema_supports_list():
 
 
 def test_default_parameter_supports_anything():
-    parameter = Parameter(name="foo")
+    parameter = Parameter(name="foo", description="Foo.")
     assert schema_supports(parameter.schema, type="string") is True
     assert schema_supports(parameter.schema, type="number") is True
     assert schema_supports(parameter.schema, type="object") is True

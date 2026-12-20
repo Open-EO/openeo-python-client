@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- No longer trigger deprecation warnings from shapely (`WKTReadingError`), xarray (`Dataset.to_array`) and geopandas (GeoJSON dicts in a geometry column) in `CsvJobDatabase`, `XarrayIO.from_netcdf_file` (used by `XarrayDataCube.from_file`) and `STACAPIJobDatabase.initialize_from_df` ([#380](https://github.com/Open-EO/openeo-python-client/issues/380))
+
 
 ## [0.55.1] - 2026-12-03
 

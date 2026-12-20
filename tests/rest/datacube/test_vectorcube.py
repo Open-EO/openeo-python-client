@@ -476,7 +476,7 @@ def test_filter_bbox_extent(vector_cube, dummy_backend, extent):
 
 
 def test_filter_bbox_extent_parameter(vector_cube, dummy_backend):
-    vc = vector_cube.filter_bbox(extent=Parameter(name="the_extent"))
+    vc = vector_cube.filter_bbox(extent=Parameter(name="the_extent", description="Extent."))
     assert dummy_backend.execute(vc, process_id="filter_bbox") == {
         "process_id": "filter_bbox",
         "arguments": {"data": {"from_node": "loadgeojson1"}, "extent": {"from_parameter": "the_extent"}},

@@ -201,7 +201,7 @@ class XarrayIO:
         band_vars = [k for k, v in ds.data_vars.items() if v.dtype.kind in {"b", "i", "u", "f"} and len(v.dims) > 0]
         ds = ds[band_vars]
 
-        r = ds.to_array(dim='bands')
+        r = ds.to_dataarray(dim="bands")
 
         # Reorder dims to proper order (t-bands-x-y at the end)
         expected_order = ("t", "bands", "x", "y")

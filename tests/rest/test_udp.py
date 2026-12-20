@@ -1,3 +1,4 @@
+import contextlib
 import re
 import warnings
 
@@ -6,6 +7,7 @@ import pytest
 
 import openeo
 from openeo.api.process import Parameter
+from openeo.internal.warnings import UserDeprecationWarning
 from openeo.rest._testing import build_capabilities
 from openeo.rest.udp import RESTUserDefinedProcess, build_process_dict
 
@@ -58,7 +60,8 @@ def test_store_simple(con100, requests_mock):
 
     adapter = requests_mock.put(API_URL + "/process_graphs/two", additional_matcher=check_body)
 
-    udp = con100.save_user_defined_process("two", two)
+    with pytest.warns(UserWarning, match="Defining user-defined process 'two' without parameters"):
+        udp = con100.save_user_defined_process("two", two)
     assert isinstance(udp, RESTUserDefinedProcess)
     assert adapter.called
 
@@ -90,15 +93,17 @@ def test_store_full(con100, requests_mock):
 
     adapter = requests_mock.put(API_URL + "/process_graphs/two", additional_matcher=check_body)
 
-    udp = con100.save_user_defined_process(
-        "two", two,
-        summary="A summary",
-        description="A description",
-        returns={"schema": {"type": ["number", "null"]}},
-        categories=["math", "simple"],
-        examples=[{"arguments": {"x": 5, "y": 2.5}, "returns": 7.5}, ],
-        links=[{"link1": "openeo.cloud", "link2": "openeo.vito.be"}],
-    )
+    with pytest.warns(UserWarning, match="Defining user-defined process 'two' without parameters"):
+        udp = con100.save_user_defined_process(
+            "two",
+            two,
+            summary="A summary",
+            description="A description",
+            returns={"schema": {"type": ["number", "null"]}},
+            categories=["math", "simple"],
+            examples=[{"arguments": {"x": 5, "y": 2.5}, "returns": 7.5}],
+            links=[{"link1": "openeo.cloud", "link2": "openeo.vito.be"}],
+        )
     assert isinstance(udp, RESTUserDefinedProcess)
     assert adapter.called
 
@@ -121,8 +126,8 @@ def test_store_collision(con100, requests_mock):
         assert body == {
             "process_graph": subtract,
             "parameters": [
-                {"name": "x", "description": "x", "schema": {"type": "number"}},
-                {"name": "y", "description": "y", "schema": {"type": "number"}}
+                {"name": "x", "description": "Minuend.", "schema": {"type": "number"}},
+                {"name": "y", "description": "Subtrahend.", "schema": {"type": "number"}},
             ],
             "public": False,
         }
@@ -132,7 +137,7 @@ def test_store_collision(con100, requests_mock):
     adapter1 = requests_mock.put(API_URL + "/process_graphs/my_subtract", additional_matcher=check_body)
     adapter2 = requests_mock.put(API_URL + "/process_graphs/subtract", additional_matcher=check_body)
 
-    parameters = [Parameter.number("x"), Parameter.number("y")]
+    parameters = [Parameter.number("x", description="Minuend."), Parameter.number("y", description="Subtrahend.")]
     with warnings.catch_warnings():
         # Turn warnings into exceptions
         warnings.simplefilter("error")
@@ -198,9 +203,12 @@ def test_store_with_parameter(con100, requests_mock, parameters, expected_parame
 
     adapter = requests_mock.put(API_URL + "/process_graphs/increment", additional_matcher=check_body)
 
-    con100.save_user_defined_process(
-        "increment", increment, parameters=parameters
-    )
+    if parameters:
+        expect_warning = contextlib.nullcontext()
+    else:
+        expect_warning = pytest.warns(UserWarning, match="Defining user-defined process 'increment' without parameters")
+    with expect_warning:
+        con100.save_user_defined_process("increment", increment, parameters=parameters)
 
     assert adapter.called
 
@@ -232,7 +240,8 @@ def test_store_with_validation(con100, requests_mock, caplog):
 
     udp_mock = requests_mock.put(API_URL + "/process_graphs/two", additional_matcher=check_body)
 
-    udp = con100.save_user_defined_process("two", two)
+    with pytest.warns(UserWarning, match="Defining user-defined process 'two' without parameters"):
+        udp = con100.save_user_defined_process("two", two)
     assert isinstance(udp, RESTUserDefinedProcess)
 
     assert udp_mock.called
@@ -256,7 +265,8 @@ def test_update(con100, requests_mock, test_data):
 
     udp = con100.user_defined_process(user_defined_process_id='evi')
 
-    udp.update(process_graph=updated_udp['process_graph'], parameters=updated_udp['parameters'])
+    with pytest.warns(UserDeprecationWarning, match="deprecated method update"):
+        udp.update(process_graph=updated_udp["process_graph"], parameters=updated_udp["parameters"])
 
     assert adapter.called
 
@@ -275,7 +285,8 @@ def test_make_public(con100, requests_mock, test_data):
 
     updated_udp = test_data.load_json("1.0.0/udp_details.json")
 
-    udp.update(process_graph=updated_udp['process_graph'], parameters=updated_udp['parameters'], public=True)
+    with pytest.warns(UserDeprecationWarning, match="deprecated method update"):
+        udp.update(process_graph=updated_udp["process_graph"], parameters=updated_udp["parameters"], public=True)
 
     assert adapter.called
 
@@ -330,9 +341,9 @@ def test_build_parameterized_cube_filters(con100, layer, dates, bbox, recwarn):
 
 
 def test_build_parameterized_cube_single_date(con100):
-    layer = Parameter.string("layer")
-    date = Parameter.string("date")
-    bbox = Parameter("bbox", schema="object")
+    layer = Parameter.string("layer", description="Collection id")
+    date = Parameter.string("date", description="Date")
+    bbox = Parameter("bbox", schema="object", description="Bbox")
     cube = con100.load_collection(layer).filter_temporal(date, date).filter_bbox(bbox)
 
     assert cube.flat_graph() == {
@@ -461,8 +472,8 @@ def test_build_parameterized_cube_filter_bbox_invalid_schema(con100):
 
 
 def test_build_parameterized_cube_load_collection_band(con100):
-    layer = Parameter.string("layer")
-    bands = [Parameter.string("band8"), Parameter.string("band12")]
+    layer = Parameter.string("layer", description="Collection id")
+    bands = [Parameter.string("band8", description="Band 8"), Parameter.string("band12", description="Band 12")]
     cube = con100.load_collection(layer, bands=bands)
 
     assert cube.flat_graph() == {
@@ -480,8 +491,8 @@ def test_build_parameterized_cube_load_collection_band(con100):
 
 
 def test_build_parameterized_cube_band_math(con100):
-    layer = Parameter.string("layer")
-    bands = [Parameter.string("band8"), Parameter.string("band12")]
+    layer = Parameter.string("layer", description="Collection id")
+    bands = [Parameter.string("band8", description="Band 8"), Parameter.string("band12", description="Band 12")]
     cube = con100.load_collection(layer, bands=bands)
     x = cube.band(0) * cube.band(1)
     assert x.flat_graph() == {
@@ -528,7 +539,7 @@ def test_build_process_dict_from_pg_dict():
             "add": {"process_id": "add", "arguments": {"x": {"from_parameter": "data"}, "y": 1}, "result": True}
         },
         process_id="increment", summary="Increment value", description="Add 1 to input.",
-        parameters=[Parameter.number(name="data")],
+        parameters=[Parameter.number(name="data", description="Input value.")],
         returns={"schema": {"type": "number"}}
     )
     expected = {
@@ -538,7 +549,7 @@ def test_build_process_dict_from_pg_dict():
         "process_graph": {
             "add": {"arguments": {"x": {"from_parameter": "data"}, "y": 1}, "process_id": "add", "result": True}
         },
-        "parameters": [{"name": "data", "description": "data", "schema": {"type": "number"}}],
+        "parameters": [{"name": "data", "description": "Input value.", "schema": {"type": "number"}}],
         "returns": {"schema": {"type": "number"}},
     }
     assert actual == expected
@@ -546,7 +557,8 @@ def test_build_process_dict_from_pg_dict():
 
 def test_build_process_dict_from_process(con100):
     from openeo.processes import add
-    data = Parameter.number("data")
+
+    data = Parameter.number("data", description="Input value.")
     proc = add(x=data, y=1)
     actual = build_process_dict(
         process_graph=proc,
@@ -561,14 +573,14 @@ def test_build_process_dict_from_process(con100):
         "process_graph": {
             "add1": {"arguments": {"x": {"from_parameter": "data"}, "y": 1}, "process_id": "add", "result": True}
         },
-        "parameters": [{"name": "data", "description": "data", "schema": {"type": "number"}}],
+        "parameters": [{"name": "data", "description": "Input value.", "schema": {"type": "number"}}],
         "returns": {"schema": {"type": "number"}},
     }
     assert actual == expected
 
 
 def test_build_process_dict_from_datacube(con100):
-    data = Parameter.number("data")
+    data = Parameter.number("data", description="Input value.")
     cube = con100.datacube_from_process("add", x=data, y=1)
     actual = build_process_dict(
         process_graph=cube,
@@ -583,7 +595,7 @@ def test_build_process_dict_from_datacube(con100):
         "process_graph": {
             "add1": {"arguments": {"x": {"from_parameter": "data"}, "y": 1}, "process_id": "add", "result": True}
         },
-        "parameters": [{"name": "data", "description": "data", "schema": {"type": "number"}}],
+        "parameters": [{"name": "data", "description": "Input value.", "schema": {"type": "number"}}],
         "returns": {"schema": {"type": "number"}},
     }
     assert actual == expected
@@ -591,7 +603,7 @@ def test_build_process_dict_from_datacube(con100):
 
 def test_build_process_dict_udf_context_param_field(con100):
     """https://github.com/Open-EO/openeo-python-client/issues/431"""
-    udf_param = Parameter.number("udf_param")
+    udf_param = Parameter.number("udf_param", description="UDF parameter.")
     cube = con100.datacube_from_process("add", x=3, y=5)
     udf = openeo.UDF(code="print(123)", runtime="Python", context={"foo": udf_param})
     cube = cube.apply(process=udf)
@@ -607,7 +619,7 @@ def test_build_process_dict_udf_context_param_field(con100):
     expected = {
         "id": "do_udf",
         "description": "do_udf",
-        "parameters": [{"name": "udf_param", "description": "udf_param", "schema": {"type": "number"}}],
+        "parameters": [{"name": "udf_param", "description": "UDF parameter.", "schema": {"type": "number"}}],
         "process_graph": {
             "add1": {"arguments": {"x": 3, "y": 5}, "process_id": "add"},
             "apply1": {
@@ -640,7 +652,7 @@ def test_build_process_dict_udf_context_param_field(con100):
 
 def test_build_process_dict_udf_context_param_direct(con100):
     """https://github.com/Open-EO/openeo-python-client/issues/431"""
-    udf_param = Parameter.number("udf_param")
+    udf_param = Parameter.number("udf_param", description="UDF parameter.")
     cube = con100.datacube_from_process("add", x=3, y=5)
     udf = openeo.UDF(code="print(123)", runtime="Python", context=udf_param)
     cube = cube.apply(process=udf)
@@ -656,7 +668,7 @@ def test_build_process_dict_udf_context_param_direct(con100):
     expected = {
         "id": "do_udf",
         "description": "do_udf",
-        "parameters": [{"name": "udf_param", "description": "udf_param", "schema": {"type": "number"}}],
+        "parameters": [{"name": "udf_param", "description": "UDF parameter.", "schema": {"type": "number"}}],
         "process_graph": {
             "add1": {"arguments": {"x": 3, "y": 5}, "process_id": "add"},
             "apply1": {

@@ -10,6 +10,7 @@ import pytest
 
 import openeo
 from openeo.api.process import Parameter
+from openeo.internal.warnings import UserDeprecationWarning
 from openeo.rest import BandMathException
 
 from .. import get_download_graph
@@ -125,7 +126,8 @@ def test_db_to_natural(con100, test_data):
 def test_ndvi_reduce_bands_udf(connection, api_version, test_data):
     # TODO #181 #312 drop this deprecated pattern
     s2_radio = connection.load_collection("SENTINEL2_RADIOMETRY_10M")
-    ndvi_coverage = s2_radio.reduce_bands_udf("def myfunction(tile):\n    print(tile)\n    return tile")
+    with pytest.warns(UserDeprecationWarning, match="deprecated method reduce_bands_udf"):
+        ndvi_coverage = s2_radio.reduce_bands_udf("def myfunction(tile):\n    print(tile)\n    return tile")
     actual_graph = get_download_graph(ndvi_coverage)
     expected_graph = test_data.load_json("%s/udf_graph.json" % api_version)["process_graph"]
     assert actual_graph == expected_graph
@@ -134,7 +136,8 @@ def test_ndvi_reduce_bands_udf(connection, api_version, test_data):
 def test_ndvi_reduce_bands_udf_legacy_v100(con100, test_data):
     # TODO #181 #312 drop this deprecated pattern
     s2_radio = con100.load_collection("SENTINEL2_RADIOMETRY_10M")
-    ndvi_coverage = s2_radio.reduce_bands_udf("def myfunction(tile):\n    print(tile)\n    return tile")
+    with pytest.warns(UserDeprecationWarning, match="deprecated method reduce_bands_udf"):
+        ndvi_coverage = s2_radio.reduce_bands_udf("def myfunction(tile):\n    print(tile)\n    return tile")
     actual_graph = get_download_graph(ndvi_coverage)
     expected_graph = test_data.load_json("1.0.0/udf_graph.json")["process_graph"]
     assert actual_graph == expected_graph
@@ -227,7 +230,7 @@ def test_ndvi_reduce_bands_udf_v100(con100, test_data):
             },
         ),
         (
-            (lambda b: b + Parameter.number("offset")),
+            (lambda b: b + Parameter.number("offset", description="Offset.")),
             {
                 "add1": {
                     "process_id": "add",
@@ -237,7 +240,7 @@ def test_ndvi_reduce_bands_udf_v100(con100, test_data):
             },
         ),
         (
-            (lambda b: Parameter.number("offset") + b),
+            (lambda b: Parameter.number("offset", description="Offset.") + b),
             {
                 "add1": {
                     "process_id": "add",
@@ -298,7 +301,7 @@ def test_gt_scalar(connection, api_version, test_data):
 def test_gt_param(connection, api_version):
     cube = connection.load_collection("S2")
     band = cube.band("B04")
-    threshold = Parameter.number(name="threshold")
+    threshold = Parameter.number(name="threshold", description="Threshold.")
     result = band > threshold
     assert get_download_graph(result, drop_save_result=True, drop_load_collection=True) == {
         "reducedimension1": {
