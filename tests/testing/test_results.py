@@ -15,6 +15,7 @@ from openeo.testing.results import (
     _DerivedFrom,
     _ProductRef,
     assert_job_results_allclose,
+    assert_json_allclose,
     assert_xarray_dataarray_allclose,
     assert_xarray_dataset_allclose,
 )
@@ -900,3 +901,105 @@ class TestDerivedFrom:
             _ProductRef(item_id="NDVI300_20250921_V3", collection_id="NDVI300"),
             _ProductRef(item_id="NDVI300_20250927_V3", collection_id="NDVI300"),
         }
+
+
+def _write_geojson_features(path, values):
+    features = []
+    for index, value in enumerate(values):
+        x = index * 2
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {"value": value},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[x, 0], [x + 1, 0], [x + 1, 1], [x, 1], [x, 0]]],
+                },
+            }
+        )
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
+
+
+@pytest.mark.parametrize(
+    ["actual", "expected", "geometry_tolerance", "matches"],
+    [
+        ([1, 2, 3], [1, 2, 3, 4], 25, True),
+        ([1, 2, 3, 4, 5], [1, 2, 3, 4], 25, True),
+        ([1, 2, 3], [1, 2, 3, 4], 24.9, False),
+        ([1, 2, 3, 4, 5], [1, 2, 3, 4], 24.9, False),
+        ([1, 2, 3], [1, 2, 3, 4], 0, False),
+        ([], [], 0, True),
+        ([], [1], 100, False),
+        ([1], [], 100, False),
+    ],
+)
+def test_json_polygon_feature_count_tolerance(tmp_path, actual, expected, geometry_tolerance, matches):
+    actual_path, expected_path = tmp_path / "actual.geojson", tmp_path / "expected.geojson"
+    _write_geojson_features(actual_path, actual)
+    _write_geojson_features(expected_path, expected)
+
+    if matches:
+        assert_json_allclose(actual_path, expected_path, geometry_tolerance=geometry_tolerance)
+    else:
+        with pytest.raises(AssertionError, match="unmatched feature|features differ"):
+            assert_json_allclose(actual_path, expected_path, geometry_tolerance=geometry_tolerance)
+
+
+@pytest.mark.parametrize(
+    ["actual", "expected"],
+    [
+        ([1, 99], [1, 2, 3, 4]),
+        ([1, 99, 3, 4, 5, 6], [1, 2, 3, 4]),
+        ([1.0, 99.0], [1.0, 2.0, 3.0, 4.0]),
+    ],
+)
+def test_json_polygon_feature_tolerance_still_compares_matched_properties(tmp_path, actual, expected):
+    actual_path, expected_path = tmp_path / "actual.geojson", tmp_path / "expected.geojson"
+    _write_geojson_features(actual_path, actual)
+    _write_geojson_features(expected_path, expected)
+
+    with pytest.raises(AssertionError, match="numeric values differ"):
+        assert_json_allclose(actual_path, expected_path, geometry_tolerance=50)
+
+
+def test_json_geometry_comparison_respects_tolerance():
+    actual = {"type": "Point", "coordinates": [0, 0]}
+    expected = {"type": "Point", "coordinates": [1, 0]}
+
+    with pytest.raises(AssertionError, match="geometries differ"):
+        assert_json_allclose(actual, expected, tolerance_m=0)
+
+
+def test_job_results_geojson_polygon_feature_count_tolerance(tmp_path):
+    actual_dir, expected_dir = tmp_path / "actual", tmp_path / "expected"
+    actual_dir.mkdir()
+    expected_dir.mkdir()
+    _write_geojson_features(actual_dir / "data.geojson", [1, 2, 3])
+    _write_geojson_features(expected_dir / "data.geojson", [1, 2, 3, 4])
+
+    with pytest.raises(AssertionError, match="unmatched feature"):
+        assert_job_results_allclose(actual_dir, expected_dir)
+    assert_job_results_allclose(actual_dir, expected_dir, geometry_tolerance=25)
+
+
+@pytest.mark.parametrize(
+    ["actual", "expected"],
+    [
+        ({"value": "1.005"}, {"value": 1.0}),
+        ({"value": 1.0}, {"value": "1.005"}),
+        ({"value": "1.005"}, {"value": "1.0"}),
+        ({"values": ["1.0", "2.0"]}, {"values": [1.0, 2.0]}),
+    ],
+)
+def test_assert_json_allclose_compares_numeric_strings(actual, expected):
+    assert_json_allclose(actual, expected, rtol=0.01, atol=0.0)
+
+
+def test_assert_json_allclose_reports_numeric_string_outside_tolerance():
+    with pytest.raises(AssertionError, match="numeric values differ"):
+        assert_json_allclose({"value": "1.02"}, {"value": 1.0}, rtol=0.01, atol=0.0)
+
+
+def test_assert_json_allclose_keeps_non_numeric_strings_exact():
+    with pytest.raises(AssertionError, match="values differ"):
+        assert_json_allclose({"label": "north"}, {"label": "south"})

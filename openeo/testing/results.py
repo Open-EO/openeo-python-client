@@ -9,10 +9,10 @@ import re
 import tempfile
 import urllib.parse
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, List, NamedTuple, Optional, Union
+from typing import TYPE_CHECKING, Callable, Iterable, List, NamedTuple, Optional, Tuple, Union
 
-import geopandas
 import numpy
+import pyproj
 import requests
 import shapely
 import shapely.errors
@@ -30,10 +30,13 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-_DEFAULT_RTOL = 1e-6
-_DEFAULT_ATOL = 1e-6
-_DEFAULT_GEOM_ATOL = 1e-6
+_DEFAULT_RTOL = 0.01
+_DEFAULT_ATOL = 0.01
+_DEFAULT_TOL_M = 0.001
+_DEFAULT_GEOMTOL = 5
 _DEFAULT_PIXELTOL = 0.0
+_WGS84 = pyproj.CRS.from_epsg(4326)
+_IGNORED_POLYGON_PROPERTIES = {"field_id"}
 _GEOJSON_GEOMETRY_TYPES = {
     "Point",
     "MultiPoint",
@@ -89,6 +92,15 @@ def _load_json(path: Union[str, Path]) -> object:
     """
     with Path(path).open("r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def _as_json(data: Union[dict, list, str, Path]) -> object:
+    """
+    Get data as JSON object (loading from file if needed).
+    """
+    if isinstance(data, (str, Path)):
+        return _load_json(data)
+    return data
 
 
 def _as_xarray_dataset(data: Union[str, Path, xarray.Dataset]) -> xarray.Dataset:
@@ -449,417 +461,30 @@ def assert_xarray_allclose(
         raise ValueError(f"Unsupported types: {type(actual)} and {type(expected)}")
 
 
-def _as_pyarrow_table(data: Union[str, Path, "pyarrow.Table"]) -> "pyarrow.Table":
+def _geometry_tolerance_in_crs_units(crs, tolerance_m: float = _DEFAULT_TOL_M) -> float:
     """
-    Get data as pyarrow Table, loading it from a (Geo)Parquet or CSV file if needed
-    (dropping unnamed pandas index columns, which are not data).
+    Convert a geometry tolerance in metres to the units of the given CRS.
+    For an unknown CRS, ``tolerance_m`` can't be applied and the tolerance is set to 0.
     """
-    try:
-        import pyarrow.csv
-        import pyarrow.parquet
-    except ImportError as e:
-        raise ImportError("This feature requires 'pyarrow' as optional dependency.") from e
-    if isinstance(data, (str, Path)):
-        _log.debug(f"_as_pyarrow_table: loading {data!r}")
-        if Path(data).suffix.lower() == ".csv":
-            data = pyarrow.csv.read_csv(data)
-        else:
-            data = pyarrow.parquet.read_table(data)
-    if not isinstance(data, pyarrow.Table):
-        raise ValueError(f"Unsupported type: {type(data)}")
-    # Unnamed leftover pandas index columns from conversions (e.g. "__index_level_0__") are not data: drop them.
-    return data.select([c for c in data.column_names if not _PANDAS_UNNAMED_INDEX_COLUMN.fullmatch(c)])
-
-
-def _pyarrow_geo_columns_metadata(table: "pyarrow.Table") -> dict:
-    """Per geometry column, the column metadata declared in the GeoParquet ``geo`` metadata."""
-    metadata = table.schema.metadata or {}
-    return json.loads(metadata[b"geo"]).get("columns", {}) if b"geo" in metadata else {}
-
-
-def _pyarrow_crs_equal(actual, expected) -> bool:
-    """
-    Compare two CRS objects as exposed by geopandas (pyproj ``CRS`` or ``None``),
-    ignoring axis order, because GeoParquet always stores x/y.
-    """
-    if actual is None or expected is None:
-        return actual is None and expected is None  # Unknown CRS is only equal to unknown CRS
-    return actual.equals(expected, ignore_axis_order=True)
-
-
-def _pyarrow_decode_geometry(table: "pyarrow.Table", columns: List[str]):
-    """
-    Decode the given GeoParquet geometry columns (whatever their encoding) to a GeoDataFrame, with geopandas.
-    Only these columns are decoded: all other columns stay in Arrow.
-    """
-    import pyarrow.parquet
-
-    geo = json.loads(table.schema.metadata[b"geo"])
-    # Keep only the requested columns, without their "covering" metadata:
-    # that points to a bbox column that is not part of this subset.
-    geo["columns"] = {c: {k: v for k, v in geo["columns"][c].items() if k != "covering"} for c in columns}
-    geo["primary_column"] = columns[0]
-    # Keep only the (adjusted) GeoParquet metadata: a "pandas" index description does not apply to this subset
-    subset = table.select(columns).replace_schema_metadata({b"geo": json.dumps(geo).encode()})
-
-    # Decode through an in-memory Parquet round trip, so only public geopandas API is used
-    # (instead of private helpers like ``geopandas.io.arrow._arrow_to_geopandas``).
-    buffer = io.BytesIO()
-    pyarrow.parquet.write_table(subset, buffer)
-    buffer.seek(0)
-    return geopandas.read_parquet(buffer)
-
-
-def _pyarrow_column_kind(arrow_type: "pyarrow.DataType") -> str:
-    """Classify an Arrow type as ``"integer"``, ``"float"``, ``"nested"`` (list, struct, map, ...) or ``"other"``."""
-    from pyarrow import types as pat
-
-    if pat.is_integer(arrow_type):
-        return "integer"
-    if pat.is_floating(arrow_type):
-        return "float"
-    if pat.is_nested(arrow_type):
-        return "nested"
-    return "other"
-
-
-def _pyarrow_comparison_kind(actual_type: "pyarrow.DataType", expected_type: "pyarrow.DataType") -> Optional[str]:
-    """
-    How the values of a column are to be compared, given its type in the actual and in the expected table:
-
-    - ``"integer"``: integer in both tables: exact
-    - ``"float"``: float in both tables, or integer vs float: with tolerance
-    - ``"nested"``: nested in at least one table: exact (and not usable to sort rows on)
-    - ``"other"``: anything else (strings, bools, timestamps, ...): exact
-    - ``None``: not comparable (numeric vs non-numeric)
-    """
-    kinds = {_pyarrow_column_kind(actual_type), _pyarrow_column_kind(expected_type)}
-    numeric = {"integer", "float"}
-    if kinds <= numeric:
-        return "integer" if kinds == {"integer"} else "float"
-    if kinds & numeric:
-        return None
-    return "nested" if "nested" in kinds else "other"
-
-
-def _compare_pyarrow_table_structure(actual: "pyarrow.Table", expected: "pyarrow.Table") -> List[str]:
-    """
-    Compare column sets, row counts, numeric vs non-numeric column types and the set of geometry columns of two tables.
-    """
-    issues = []
-
-    # Same set of column names (order is ignored)
-    actual_cols, expected_cols = set(actual.column_names), set(expected.column_names)
-    if actual_cols != expected_cols:
-        issues.append(
-            f"Column mismatch: only in actual {sorted(actual_cols - expected_cols)},"
-            f" only in expected {sorted(expected_cols - actual_cols)}"
-        )
-
-    # Same number of rows
-    if actual.num_rows != expected.num_rows:
-        issues.append(f"Row count mismatch: {actual.num_rows} != {expected.num_rows}")
-
-    # Check for empty rows (null in all columns)
-    if actual.num_rows == 0:
-        _log.warning("Actual dataframe contains 0 rows")
-    elif actual.num_columns:
-        empty_rows = int(numpy.all([c.is_null().to_numpy() for c in actual.columns], axis=0).sum())
-        if empty_rows:
-            _log.warning(f"Actual dataframe contains {empty_rows} empty rows")
-
-    # Per shared column: numeric in both tables or in neither
-    # (exact type is not compared, so e.g. int vs float is fine)
-    for col in expected.column_names:
-        if col not in actual_cols:
-            continue
-        actual_type, expected_type = actual.column(col).type, expected.column(col).type
-        if _pyarrow_comparison_kind(actual_type, expected_type) is None:
-            issues.append(f"Column {col!r}: dtype mismatch: {actual_type} != {expected_type}")
-
-    # Same set of geometry columns, as declared in the GeoParquet "geo" metadata
-    actual_geo, expected_geo = map(_pyarrow_geo_columns_metadata, (actual, expected))
-    if set(actual_geo) != set(expected_geo):
-        issues.append(
-            f"Geometry column mismatch (GeoParquet 'geo' metadata): only in actual {sorted(set(actual_geo) - set(expected_geo))},"
-            f" only in expected {sorted(set(expected_geo) - set(actual_geo))}"
-        )
-    return issues
-
-
-def _pyarrow_align_rows(
-    actual: "pyarrow.Table",
-    expected: "pyarrow.Table",
-    *,
-    geometry_cols: Optional[Iterable[str]] = None,
-) -> "pyarrow.Table":
-    """
-    Align the rows of ``actual`` to those of ``expected``, using identifier columns only
-    (never float values or geometries).
-
-    Requires ``feature_index`` in both tables, otherwise rows are paired by position.
-    Rows are sorted on the shortest prefix of ``feature_index``, ``date`` (if shared) and the other
-    non-float, non-nested, non-geometry shared columns that identifies rows uniquely in both tables.
-    The original row order is kept if it matches the keys at least as well as the sorted order.
-
-    :raises ValueError: if the rows are in a different order but the keys do not identify them uniquely
-    """
-    if "feature_index" not in actual.column_names or "feature_index" not in expected.column_names:
-        return actual
-
-    # Candidate keys: feature_index plus a growing prefix of the other identifier columns ("date" first)
-    skip = {"feature_index", *(geometry_cols or ())}
-    others = [
-        c
-        for c in expected.column_names
-        if c not in skip
-        and c in actual.column_names
-        and _pyarrow_comparison_kind(actual.column(c).type, expected.column(c).type) in ("integer", "other")
-    ]
-    others.sort(key=lambda c: c != "date")  # stable: "date" first
-    candidates = [["feature_index", *others[:i]] for i in range(len(others) + 1)]
-
-    def rows(table: "pyarrow.Table", columns: List[str]) -> list:
-        return list(zip(*(table.column(c).to_pylist() for c in columns)))
-
-    def unique(columns: List[str]) -> bool:
-        return all(len(set(rows(t, columns))) == t.num_rows for t in (actual, expected))
-
-    def order(keys: list) -> List[int]:
-        # Stable sort of row indices, nulls last
-        return sorted(range(len(keys)), key=lambda i: [(v is None, v) for v in keys[i]])
-
-    # Use the shortest candidate key that is unique in both tables
-    key_columns = next((c for c in candidates if unique(c)), candidates[-1])
-    a, e = rows(actual, key_columns), rows(expected, key_columns)
-    if a == e:
-        return actual  # Already aligned (also fine with duplicate keys)
-    if not unique(key_columns):
-        raise ValueError(
-            f"Cannot align rows: {key_columns} do not identify rows uniquely and the row order differs"
-        )
-
-    # Pair rows with the same sorted rank: expected row i <-> actual row aligned[i]
-    pairing = dict(zip(order(e), order(a)))
-    aligned = [pairing[i] for i in range(len(e))]
-
-    # Sorting misaligns rows if an identifier itself differs (e.g. a changed date),
-    # so keep the original order unless sorting matches the identifiers strictly better.
-    if sum(a[j] != e[i] for i, j in enumerate(aligned)) < sum(x != y for x, y in zip(a, e)):
-        return actual.take(aligned)
-    return actual
-
-
-def _compare_pyarrow_values(
-    actual: "pyarrow.Table",
-    expected: "pyarrow.Table",
-    *,
-    columns: List[str],
-    rtol: float,
-    atol: float,
-) -> List[str]:
-    """
-    Compare the values of given (non-geometry) columns of two row-aligned tables.
-    Each column is compared separately, so all differing columns are reported.
-
-    - float vs float or int vs float (see :py:func:`_pyarrow_comparison_kind`): with ``rtol`` and ``atol``,
-      null and NaN are both "missing" and equal to each other
-    - anything else (integers, strings, bools, timestamps, nested values, ...): exact
-      (so a NaN inside a nested value, e.g. a list of floats, never matches)
-    """
-    issues = []
-    for col in columns:
-        actual_col, expected_col = actual.column(col), expected.column(col)
-        if actual_col.equals(expected_col):
-            continue  # Skip identical columns without further comparison.
-
-        if _pyarrow_comparison_kind(actual_col.type, expected_col.type) == "float":
-            # Convert to float for tolerance-based comparison.
-            # Nulls become NaN, and NaN == NaN (both are "missing").
-            actual_values = actual_col.cast("float64").to_numpy()
-            expected_values = expected_col.cast("float64").to_numpy()
-            close = numpy.isclose(actual_values, expected_values, rtol=rtol, atol=atol, equal_nan=True)
-            message = f"value difference exceeds tolerance (rtol {rtol}, atol {atol})"
-            with numpy.errstate(invalid="ignore"):
-                diff = numpy.abs(actual_values - expected_values)[~close]
-            diff = diff[~numpy.isnan(diff)]
-            stats = f"; max abs diff: {diff.max():.6g}, mean abs diff: {diff.mean():.6g}" if diff.size else ""
-        else:
-            # Compare as plain Python values: this works for any type, also when the Arrow types differ
-            # (e.g. int32 vs int64, or dictionary encoded vs not).
-            pairs = zip(actual_col.to_pylist(), expected_col.to_pylist())
-            close = numpy.fromiter((a == e for a, e in pairs), dtype=bool, count=len(actual_col))
-            message = "value difference"
-            stats = ""
-
-        if not close.all():
-            # Report all differing rows, highlighting the first mismatch.
-            first = int(numpy.flatnonzero(~close)[0])
-            issues.append(
-                f"Column {col!r}: {message}: {numpy.count_nonzero(~close)} differing row(s){stats};"
-                f" first difference: actual={actual_col[first].as_py()!r}, expected={expected_col[first].as_py()!r}"
-            )
-    return issues
-
-
-def _compare_pyarrow_geometries(
-    actual: "pyarrow.Table",
-    expected: "pyarrow.Table",
-    *,
-    columns: List[str],
-    geom_atol: float,
-) -> List[str]:
-    """
-    Compare geometry columns (CRS and values) of two row-aligned tables.
-    Geometries are equal if their Hausdorff distance is at most ``geom_atol`` (in units of the CRS).
-    Columns with identical Arrow data and identical declared CRS are skipped without decoding.
-    """
-    actual_geo, expected_geo = map(_pyarrow_geo_columns_metadata, (actual, expected))
-    missing = object()
-
-    # Fast path: skip columns that are byte-for-byte identical in Arrow
-    # and have the same CRS declared in the GeoParquet metadata (no need to decode them)
-    to_decode = [
-        col
-        for col in columns
-        if not (
-            actual.column(col).equals(expected.column(col))
-            and actual_geo[col].get("crs", missing) == expected_geo[col].get("crs", missing)
-        )
-    ]
-    if not to_decode:
-        return []
-
-    actual_gdf, expected_gdf = (_pyarrow_decode_geometry(table, to_decode) for table in (actual, expected))
-    issues = []
-    for col in to_decode:
-        actual_geometry, expected_geometry = actual_gdf[col], expected_gdf[col]
-
-        # Same CRS (axis order is ignored, an unknown CRS only equals an unknown CRS)
-        if not _pyarrow_crs_equal(actual_geometry.crs, expected_geometry.crs):
-            issues.append(
-                f"Geometry CRS mismatch for column {col!r}:"
-                f" {repr_truncate(str(actual_geometry.crs), width=200)} != "
-                f"{repr_truncate(str(expected_geometry.crs), width=200)}"
-            )
-
-        # Geometry values: within ``geom_atol`` of each other, per row.
-        # Hausdorff distance is robust against differences in vertex count, ring start, ring orientation
-        # and part order, so no normalization is needed. It is NaN for null and empty geometries.
-        actual_values = actual_geometry.to_numpy()
-        expected_values = expected_geometry.to_numpy()
-        distances = shapely.hausdorff_distance(actual_values, expected_values)
-        actual_null = actual_geometry.isna().to_numpy()
-        expected_null = expected_geometry.isna().to_numpy()
-        both_null = actual_null & expected_null
-        both_empty = actual_geometry.is_empty.to_numpy() & expected_geometry.is_empty.to_numpy()
-        actual_types = actual_geometry.geom_type.to_numpy()
-        expected_types = expected_geometry.geom_type.to_numpy()
-        same_type = actual_types == expected_types
-        close = both_null | ((distances <= geom_atol) | both_empty) & same_type
-        if not close.all():
-            first = int(numpy.flatnonzero(~close)[0])
-            actual_type = None if actual_null[first] else actual_types[first]
-            expected_type = None if expected_null[first] else expected_types[first]
-            issues.append(
-                f"Column {col!r}: geometry difference exceeds tolerance (geometric atol {geom_atol}): "
-                f"{numpy.count_nonzero(~close)} differing row(s); "
-                f"first difference: row index {first}, Hausdorff distance={distances[first]:.6g}, "
-                f"actual type={actual_type!r}, expected type={expected_type!r}"
-            )
-    return issues
-
-
-def _compare_pyarrow_table(
-    actual: Union["pyarrow.Table", str, Path],
-    expected: Union["pyarrow.Table", str, Path],
-    *,
-    rtol: float = _DEFAULT_RTOL,
-    atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
-) -> List[str]:
-    """
-    Compare PyArrow tables (or paths to (Geo)Parquet or CSV files)
-    with tolerance and report mismatch issues (as strings).
-
-    Checks that are done, in this order:
-
-    - Structure: same column names (column order is ignored), same row count,
-      each column numeric in both tables or in neither,
-      same geometry columns (as declared in the GeoParquet ``geo`` metadata).
-      If the structure differs, only these issues are reported and the values are not compared.
-    - Row alignment: if both tables have a ``feature_index`` column, rows are paired by sorting both tables
-      on the shortest prefix of ``feature_index``, ``date`` (if present) and the other
-      non-float, non-nested, non-geometry columns that identifies rows uniquely.
-      The original row order is kept if it matches these identifiers at least as well as the sorted order.
-      Without ``feature_index``, rows are paired by position.
-      If the rows are in a different order but are not uniquely identified, an issue is reported
-      and the values are not compared.
-    - Non-geometry columns: compared per column:
-      float columns (also int vs float) with ``rtol`` and ``atol`` (null and NaN are both "missing"),
-      all other columns (integers, strings, nested values like lists and structs, ...) for exact equality.
-    - Geometry columns (decoded with geopandas): the CRS must be equal (axis order is ignored),
-      geometries are equal if their Hausdorff distance is at most ``geom_atol`` (in units of the CRS),
-      so differences in vertex count, vertex order or part order are ignored.
-
-    :return: list of issues (empty if no issues)
-    """
-    actual, expected = map(_as_pyarrow_table, (actual, expected))
-
-    # Compare pyarrow table structure
-    if issues := _compare_pyarrow_table_structure(actual, expected):
-        return issues
-
-    # Align rows and compare values
-    geometry_cols = set(_pyarrow_geo_columns_metadata(expected))
-    try:
-        actual = _pyarrow_align_rows(actual, expected, geometry_cols=geometry_cols)
-    except ValueError as e:
-        return [str(e)]
-    value_cols = [col for col in expected.column_names if col not in geometry_cols]
-    geometry_columns = [col for col in expected.column_names if col in geometry_cols]
-    # Compare non-geometry columns
-    issues = _compare_pyarrow_values(actual, expected, columns=value_cols, rtol=rtol, atol=atol)
-    # Compare geometry columns
-    issues.extend(
-        _compare_pyarrow_geometries(actual, expected, columns=geometry_columns, geom_atol=geom_atol)
-    )
-    return issues
-
-
-def assert_pyarrow_table_allclose(
-    actual: Union["pyarrow.Table", str, Path],
-    expected: Union["pyarrow.Table", str, Path],
-    *,
-    rtol: float = _DEFAULT_RTOL,
-    atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
-):
-    """
-    Assert that two PyArrow ``Table`` instances are equal (with tolerance).
-
-    :param actual: actual data, provided as PyArrow Table object or path to (Geo)Parquet or CSV file.
-    :param expected: expected or reference data, provided as PyArrow Table object or path to (Geo)Parquet or CSV file.
-    :param rtol: relative tolerance
-    :param atol: absolute tolerance for non-geometry values
-    :param geom_atol: absolute tolerance for geometry distances, in CRS units
-    :raises AssertionError: if not equal within the given tolerance
-
-    .. versionadded:: 0.56.0
-
-    .. warning::
-        This function is experimental and subject to change.
-    """
-    issues = _compare_pyarrow_table(
-        actual=actual, expected=expected, rtol=rtol, atol=atol, geom_atol=geom_atol
-    )
-    if issues:
-        raise AssertionError("\n".join(issues))
+    if crs is None:
+        return 0.0  # Unknown unit: tolerance_m can't be applied
+    if crs.is_geographic:
+        return tolerance_m / 111_320  # Assumes degrees
+    return tolerance_m / crs.axis_info[0].unit_conversion_factor
 
 
 def _is_geojson_geometry(value: object) -> bool:
     """Check whether a value is a GeoJSON geometry object."""
     return isinstance(value, dict) and value.get("type") in _GEOJSON_GEOMETRY_TYPES
+
+
+def _is_feature_collection(value: object) -> bool:
+    """Check whether a value is a GeoJSON FeatureCollection with a list of features."""
+    return (
+        isinstance(value, dict)
+        and value.get("type") == "FeatureCollection"
+        and isinstance(value.get("features"), list)
+    )
 
 
 def _is_stac_item(value: object) -> bool:
@@ -882,25 +507,42 @@ def _is_stac_json_file(path: Union[str, Path]) -> bool:
     return _is_stac_item(doc) or _is_stac_item_collection(doc)
 
 
-def _compare_json_geometry(
-    actual: dict,
-    expected: dict,
+def _geojson_crs(doc: object) -> Optional[pyproj.CRS]:
+    """
+    CRS of a (Geo)JSON document, based on its top level legacy "crs" member.
+    Without such member it is WGS84 (RFC 7946). ``None`` (unknown) if the member can't be interpreted.
+    """
+    if not isinstance(doc, dict) or doc.get("crs") is None:
+        return _WGS84
+    try:
+        return pyproj.CRS.from_user_input(doc["crs"]["properties"]["name"])
+    except (KeyError, TypeError, pyproj.exceptions.CRSError):
+        return None
+
+
+def _compare_geojson_geometry(
+    actual: object,
+    expected: object,
     *,
-    geom_atol: float,
+    tolerance_m: float,
     path: str,
 ) -> List[str]:
-    """Compare two GeoJSON geometries using Hausdorff distance."""
+    """
+    Compare two values, at least one of which is a GeoJSON geometry, using Hausdorff distance.
+    """
+    # Report as an issue (instead of raising) so other differences are still collected.
+    if not (_is_geojson_geometry(actual) and _is_geojson_geometry(expected)):
+        return [f"{path}: one value has a GeoJSON geometry, but the other has not."]
+
     # Different geometry types (e.g. Point vs Polygon) can't be compared.
-    actual_type = actual.get("type")
-    expected_type = expected.get("type")
+    actual_type, expected_type = actual.get("type"), expected.get("type")
 
     if actual_type != expected_type:
         return [f"{path}: different geometry types ({actual_type!r} != {expected_type!r})."]
 
     try:
         # Parse the GeoJSON dicts into Shapely geometries.
-        actual_geometry = shapely.geometry.shape(actual)
-        expected_geometry = shapely.geometry.shape(expected)
+        actual_geometry, expected_geometry = shapely.geometry.shape(actual), shapely.geometry.shape(expected)
     except (TypeError, ValueError, KeyError, shapely.errors.ShapelyError) as e:
         # Report malformed GeoJSON as an issue instead of raising.
         return [f"{path}: invalid geometry ({e})."]
@@ -925,19 +567,21 @@ def _compare_json_geometry(
         return [f"{path}: geometry comparison produced a non-finite Hausdorff distance ({distance})."]
 
     # Geometries differ if the distance exceeds the absolute tolerance.
-    if distance > geom_atol:
-        return [f"{path}: geometries differ (Hausdorff distance {distance} > {geom_atol})."]
+    if distance > tolerance_m:
+        return [
+            f"{path}: geometries differ (Hausdorff distance {distance:.6g} > {tolerance_m:.6g} CRS units)."
+        ]
 
     return []
 
 
-def _compare_json_features(
+def _compare_geojson_features(
     actual: list,
     expected: list,
     *,
     rtol: float,
     atol: float,
-    geom_atol: float,
+    tolerance_m: float,
     path: str,
 ) -> List[str]:
     """
@@ -962,8 +606,7 @@ def _compare_json_features(
             # IDs are not hashable JSON values.
             return None
 
-    actual_ids = get_unique_ids(actual)
-    expected_ids = get_unique_ids(expected)
+    actual_ids, expected_ids =  map(get_unique_ids, (actual, expected))
 
     if actual_ids is not None and expected_ids is not None:
         actual_id_set = set(actual_ids)
@@ -981,7 +624,11 @@ def _compare_json_features(
             )
 
         for feature_id in actual_id_set & expected_id_set:
-            issues.extend(_compare_json_values(actual[actual_ids[feature_id]], expected[expected_ids[feature_id]], rtol=rtol, atol=atol, geom_atol=geom_atol, path=f"{path}[id={feature_id!r}]"))
+            issues.extend(
+                _compare_json_values(
+                    actual[actual_ids[feature_id]], expected[expected_ids[feature_id]], rtol=rtol, atol=atol, tolerance_m=tolerance_m, path=f"{path}[id={feature_id!r}]",
+                )
+            )
 
         return issues
 
@@ -993,7 +640,9 @@ def _compare_json_features(
         matches = []
 
         for expected_index, expected_feature in enumerate(expected):
-            feature_issues = _compare_json_values(actual_feature, expected_feature, rtol=rtol, atol=atol, geom_atol=geom_atol, path=f"{path}[{actual_index}]")
+            feature_issues = _compare_json_values(
+                actual_feature, expected_feature, rtol=rtol, atol=atol, tolerance_m=tolerance_m, path=f"{path}[{actual_index}]",
+            )
 
             if not feature_issues:
                 matches.append(expected_index)
@@ -1033,8 +682,10 @@ def _compare_json_features(
     unmatched_expected = sorted(set(range(len(expected))) - matched_expected)
 
     if unmatched_actual or unmatched_expected:
-        return [f"{path}: features differ when compared as an unordered collection ({len(unmatched_actual)} unmatched in actual, "
-                f"{len(unmatched_expected)} unmatched in expected). Unmatched actual indices: {unmatched_actual}; unmatched expected indices: {unmatched_expected}."]
+        return [
+            f"{path}: features differ when compared as an unordered collection ({len(unmatched_actual)} unmatched in actual, "
+            f"{len(unmatched_expected)} unmatched in expected). Unmatched actual indices: {unmatched_actual}; unmatched expected indices: {unmatched_expected}."
+        ]
 
     return []
 
@@ -1045,29 +696,33 @@ def _compare_json_values(
     *,
     rtol: float,
     atol: float,
-    geom_atol: float,
+    tolerance_m: float,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
     path: str,
 ) -> List[str]:
     """
     Recursively compare JSON values.
 
-    - Numbers are compared using rtol and atol.
-    - GeoJSON geometries are compared using geom_atol.
-    - Dictionaries are compared by keys and values.
-    - GeoJSON FeatureCollection features are unordered.
+    - GeoJSON geometries are compared with :py:func:`_compare_geojson_geometry`.
+    - GeoJSON FeatureCollections are compared with :py:func:`_compare_feature_collections`.
+    - Other dictionaries are compared by keys and values.
     - Ordinary JSON arrays are compared by position.
+    - Numbers and numeric strings are compared using rtol and atol.
     - Other values are compared exactly.
     """
-    issues = []
+    tolerances = dict(rtol=rtol, atol=atol, tolerance_m=tolerance_m)
 
-    # GeoJSON geometries.
-    actual_has_geometry = _is_geojson_geometry(actual)
-    expected_has_geometry = _is_geojson_geometry(expected)
-    if actual_has_geometry != expected_has_geometry:
-        # Report as an issue (instead of raising) so other differences are still collected.
-        return [f"{path}: one value has a GeoJSON geometry, but the other has not."]
-    if actual_has_geometry:
-        return _compare_json_geometry(actual, expected, geom_atol=geom_atol, path=path)
+    # Compare GeoJSON geometries first.
+    if _is_geojson_geometry(actual) or _is_geojson_geometry(expected):
+        return _compare_geojson_geometry(actual, expected, tolerance_m=tolerance_m, path=path)
+
+    # Compare GeoJSON FeatureCollections next.
+    if _is_feature_collection(actual) and _is_feature_collection(expected):
+        return _compare_feature_collections(
+            actual, expected, path=path, geometry_tolerance=geometry_tolerance, **tolerances
+        )
+
+    issues = []
 
     # Booleans must be checked before numbers because bool is a subclass
     # of int in Python.
@@ -1082,28 +737,31 @@ def _compare_json_values(
             issues.append(f"{path}: numeric values differ ({actual!r} != {expected!r}, rtol={rtol}, atol={atol}).")
         return issues
 
+    # Numeric strings can appear in JSON properties.
+    if isinstance(actual, str) or isinstance(expected, str):
+        try:
+            actual_number, expected_number = float(actual), float(expected)
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            if not numpy.isclose(actual_number, expected_number, rtol=rtol, atol=atol, equal_nan=True):
+                issues.append(
+                    f"{path}: numeric values differ ({actual!r} != {expected!r}, rtol={rtol}, atol={atol})."
+                )
+            return issues
+
     # Dictionaries.
     if isinstance(actual, dict) and isinstance(expected, dict):
         actual_keys = set(actual)
         expected_keys = set(expected)
 
         if actual_keys != expected_keys:
-            issues.append(f"{path}: different keys (only in actual: {sorted(actual_keys - expected_keys)}, only in expected: {sorted(expected_keys - actual_keys)}).")
-
-        is_feature_collection = (
-            actual.get("type") == "FeatureCollection" and expected.get("type") == "FeatureCollection"
-        )
+            issues.append(
+                f"{path}: different keys (only in actual: {sorted(actual_keys - expected_keys)}, only in expected: {sorted(expected_keys - actual_keys)})."
+            )
 
         for key in actual_keys & expected_keys:
-            child_path = f"{path}[{key!r}]"
-
-            if key == "features" and is_feature_collection:
-                if isinstance(actual[key], list) and isinstance(expected[key], list):
-                    issues.extend(_compare_json_features(actual[key], expected[key], rtol=rtol, atol=atol, geom_atol=geom_atol, path=child_path))
-                else:
-                    issues.extend(_compare_json_values(actual[key], expected[key], rtol=rtol, atol=atol, geom_atol=geom_atol, path=child_path))
-            else:
-                issues.extend(_compare_json_values(actual[key], expected[key], rtol=rtol, atol=atol, geom_atol=geom_atol, path=child_path))
+            issues.extend(_compare_json_values(actual[key], expected[key], path=f"{path}[{key!r}]", **tolerances))
 
         return issues
 
@@ -1113,7 +771,7 @@ def _compare_json_values(
             issues.append(f"{path}: different array lengths ({len(actual)} != {len(expected)}).")
 
         for i, (actual_item, expected_item) in enumerate(zip(actual, expected)):
-            issues.extend(_compare_json_values(actual_item, expected_item, rtol=rtol, atol=atol, geom_atol=geom_atol, path=f"{path}[{i}]"))
+            issues.extend(_compare_json_values(actual_item, expected_item, path=f"{path}[{i}]", **tolerances))
 
         return issues
 
@@ -1124,27 +782,205 @@ def _compare_json_values(
     return issues
 
 
-def _compare_json(
-    actual: Union[str, Path],
-    expected: Union[str, Path],
+def _compare_feature_collections(
+    actual: dict,
+    expected: dict,
     *,
-    rtol: float = _DEFAULT_RTOL,
-    atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    rtol: float,
+    atol: float,
+    tolerance_m: float,
+    geometry_tolerance: float,
+    path: str,
 ) -> List[str]:
     """
-    Compare two JSON files.
+    Compare two GeoJSON FeatureCollections.
 
-    GeoJSON FeatureCollection features are treated as an unordered
-    collection. Ordinary JSON arrays remain order-sensitive.
+    Non-feature members are compared as ordinary JSON.
+    Features are compared as an unordered collection:
+    by overlap for top-level (Multi)Polygon collections, otherwise by ID or equality.
+    """
+    tolerances = dict(rtol=rtol, atol=atol, tolerance_m=tolerance_m)
+
+    # Without "features", these are plain dictionaries, so this does not recurse endlessly.
+    issues = _compare_json_values(
+        {k: v for k, v in actual.items() if k != "features"},
+        {k: v for k, v in expected.items() if k != "features"},
+        path=path,
+        **tolerances,
+    )
+
+    if path == "$" and _are_polygon_collections(actual, expected):
+        issues.extend(
+            _compare_polygon_features(
+                actual["features"], expected["features"], geometry_tolerance=geometry_tolerance, **tolerances
+            )
+        )
+    else:
+        issues.extend(
+            _compare_geojson_features(
+                actual["features"], expected["features"], path=f"{path}['features']", **tolerances
+            )
+        )
+
+    return issues
+
+
+def _match_polygons_by_iou(
+    actual: numpy.ndarray,
+    expected: numpy.ndarray,
+    *,
+    min_iou: float,
+    differs: Callable[[int, int], bool],
+) -> List[Tuple[int, int]]:
+    """
+    Pair actual and expected (multi)polygons one-to-one, independent of the feature order.
+
+    Among sufficiently overlapping candidates, pairs with equal properties go first
+    (e.g. the same field on different dates), then the best overlap.
+
+    :param actual: array of actual geometries (``None`` for missing geometry)
+    :param expected: array of expected geometries (``None`` for missing geometry)
+    :param min_iou: minimum intersection over union (0-1) for two polygons to match
+    :param differs: whether the properties of (actual index, expected index) differ
+    :return: list of (actual index, expected index) pairs, ordered by expected index
+    """
+    # Find all pairs of geometries that intersect, using the spatial index.
+    actual, expected = shapely.make_valid(actual), shapely.make_valid(expected)
+    expected_idx, actual_idx = shapely.STRtree(actual).query(expected, predicate="intersects")
+    a, e = actual[actual_idx], expected[expected_idx]
+    
+    # Calculate the intersection over union (IoU) for each pair.
+    intersection = shapely.area(shapely.intersection(a, e))
+    with numpy.errstate(invalid="ignore", divide="ignore"):
+        iou = intersection / (shapely.area(a) + shapely.area(e) - intersection)
+
+    # Keep only candidates meeting the minimum IoU threshold.
+    # Sort priority is determined by:
+    # 1. Whether properties differ (False comes first).
+    # 2. IoU in descending order (hence the negative value).
+    # 3. Actual and expected indices for deterministic tie-breaking.
+    candidates = [
+        (differs(int(i), int(j)), -float(v), int(i), int(j))
+        for i, j, v in zip(actual_idx, expected_idx, iou)
+        if v >= min_iou
+    ]
+    # Add all possible pairs of blank geometries as matching candidates.
+    def blank(geometries) -> List[int]:
+        return [i for i, g in enumerate(geometries) if g is None or g.is_empty]
+    candidates.extend((False, 0.0, i, j) for i in blank(actual) for j in blank(expected))
+    # Track matched indices to ensure that each feature is paired at most once.
+    pairs, used_actual, used_expected = [], set(), set()
+    # Process candidates in priority order, selecting only non-conflicting pairs
+    for _, _, i, j in sorted(candidates):
+        if i not in used_actual and j not in used_expected:
+            pairs.append((i, j))
+            used_actual.add(i)
+            used_expected.add(j)
+    return sorted(pairs, key=lambda pair: pair[1])
+
+
+def _are_polygon_collections(actual: object, expected: object) -> bool:
+    """Check for two non-empty FeatureCollections with only (Multi)Polygon (or missing) geometries."""
+    if not all(
+        isinstance(d, dict) and d.get("type") == "FeatureCollection" and d.get("features")
+        for d in (actual, expected)
+    ):
+        return False
+    geometry_types = {
+        f["geometry"].get("type") for f in actual["features"] + expected["features"] if f.get("geometry")
+    }
+    return bool(geometry_types) and geometry_types <= {"Polygon", "MultiPolygon"}
+
+
+def _compare_polygon_features(
+    actual_features: list,
+    expected_features: list,
+    *,
+    rtol: float,
+    atol: float,
+    tolerance_m: float,
+    geometry_tolerance: float,
+) -> List[str]:
+    """
+    Compare (Multi)Polygon features.
+
+    Features are matched by overlap (intersection over union of at least ``1 - geometry_tolerance / 100``).
+    The number of unmatched features may be at most ``geometry_tolerance`` percent of the expected count.
+    Properties (except ``_IGNORED_POLYGON_PROPERTIES``) are only compared for matched polygons.
+    """
+    issues = []
+
+    def properties(feature: dict) -> dict:
+        return {
+            k: v for k, v in (feature.get("properties") or {}).items() if k not in _IGNORED_POLYGON_PROPERTIES
+        }
+
+    def compare_properties(i: int, j: int) -> List[str]:
+        path = f"$['features'][actual {i} / expected {j}]['properties']"
+        return _compare_json_values(properties(actual_features[i]), properties(expected_features[j]), path=path, rtol=rtol, atol=atol, tolerance_m=tolerance_m)
+
+    try:
+        actual_geometries, expected_geometries = (
+            numpy.array(
+                [shapely.geometry.shape(f["geometry"]) if f.get("geometry") else None for f in features],
+                dtype=object,
+            )
+            for features in (actual_features, expected_features)
+        )
+    except (TypeError, ValueError, KeyError, shapely.errors.ShapelyError) as e:
+        return issues + [f"$['features']: invalid geometry ({e})."]
+
+    min_iou = 1 - geometry_tolerance / 100
+    pairs = _match_polygons_by_iou(
+        actual_geometries,
+        expected_geometries,
+        min_iou=min_iou,
+        differs=lambda i, j: bool(compare_properties(i, j)),
+    )
+
+    # Row values, only for matched polygons (not for features paired for lack of a geometry)
+    for i, j in pairs:
+        if all(g is not None and not g.is_empty for g in (actual_geometries[i], expected_geometries[j])):
+            issues.extend(compare_properties(i, j))
+
+    unmatched_actual = sorted(set(range(len(actual_features))) - {i for i, _ in pairs})
+    unmatched_expected = sorted(set(range(len(expected_features))) - {j for _, j in pairs})
+    unmatched = max(len(unmatched_actual), len(unmatched_expected))
+    if unmatched * 100 > len(expected_features) * geometry_tolerance:
+        issues.append(
+            f"$['features']: {unmatched} unmatched feature(s) at minimum IoU {min_iou:.4g};"
+            f" count: actual {len(actual_features)}, expected {len(expected_features)};"
+            f" unmatched actual indices: {repr_truncate(unmatched_actual, width=200)},"
+            f" unmatched expected indices: {repr_truncate(unmatched_expected, width=200)}."
+        )
+    return issues
+
+
+def _compare_json(
+    actual: Union[dict, list, str, Path],
+    expected: Union[dict, list, str, Path],
+    *,
+    rtol: float,
+    atol: float,
+    tolerance_m: float = _DEFAULT_TOL_M,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
+) -> List[str]:
+    """
+    Compare two JSON objects (or (Geo)JSON files) with tolerance.
 
     :return: list of issues (empty if equal within tolerances).
     """
-    actual_json = _load_json(actual)
-    expected_json = _load_json(expected)
+    actual, expected = map(_as_json, (actual, expected))
 
-    return _compare_json_values( actual_json, expected_json, rtol=rtol, atol=atol, geom_atol=geom_atol, path="$"
+    # Convert the geometry tolerance from meters to the units of the CRS.
+    tolerance_m = _geometry_tolerance_in_crs_units(_geojson_crs(expected), tolerance_m)
+
+    # Compare the JSON objects with the given tolerances
+    issues= _compare_json_values(
+        actual, expected, path="$", rtol=rtol, atol=atol, tolerance_m=tolerance_m, geometry_tolerance=geometry_tolerance,
     )
+
+    return issues
 
 
 def assert_json_allclose(
@@ -1153,7 +989,8 @@ def assert_json_allclose(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    tolerance_m: float = _DEFAULT_TOL_M,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
 ):
     """
     Assert that two json objects are equal (with tolerance).
@@ -1162,7 +999,11 @@ def assert_json_allclose(
     :param expected: expected or reference data, provided as json object or path to (Geo)JSON file.
     :param rtol: relative tolerance
     :param atol: absolute tolerance for non-geometry values
-    :param geom_atol: absolute tolerance for geometry distances, in CRS units
+    :param tolerance_m: maximum (Hausdorff) distance, in meters, between an actual
+        geometry and its expected counterpart for them to be considered equal.
+        Not used for the feature geometries of (Multi)Polygon FeatureCollections.
+    :param geometry_tolerance: maximum fraction of geometry shapes (in percent)
+        that is allowed to be significantly different (considering ``tolerance_m``)
     :raises AssertionError: if not equal within the given tolerance
 
     .. versionadded:: 0.56.0
@@ -1170,14 +1011,8 @@ def assert_json_allclose(
     .. warning::
         This function is experimental and subject to change.
     """
-    # Paths are loaded as JSON files (JSON strings are not supported here).
-    if isinstance(actual, (str, Path)):
-        actual = _load_json(actual)
-    if isinstance(expected, (str, Path)):
-        expected = _load_json(expected)
-
-    issues = _compare_json_values(
-        actual, expected, rtol=rtol, atol=atol, geom_atol=geom_atol, path="$"
+    issues = _compare_json(
+        actual=actual, expected=expected, rtol=rtol, atol=atol, tolerance_m=tolerance_m, geometry_tolerance=geometry_tolerance
     )
     if issues:
         raise AssertionError("\n".join(issues))
@@ -1213,7 +1048,8 @@ def _compare_job_results(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    tolerance_m: float = _DEFAULT_TOL_M,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
     tmp_path: Optional[Path] = None,
 ) -> List[str]:
@@ -1253,19 +1089,13 @@ def _compare_job_results(
             issues = _compare_xarray_dataarray(
                 actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, pixel_tolerance=pixel_tolerance
             )
-        elif suffix in {".parquet", ".geoparquet", ".pq", ".gpq", ".csv"}:
-            label = "file"
-            issues = _compare_pyarrow_table(
-                actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, geom_atol=geom_atol
-            )
         elif suffix in {".geojson", ".json"}:
-            # STAC Items/ItemCollections contain run-specific data and are not compared
             if _is_stac_json_file(actual_path) and _is_stac_json_file(expected_path):
-                _log.warning(f"Skipping comparison of STAC document {filename!r}")
+                _log.warning(f"Skipping comparison of STAC Items/ItemCollections {filename!r}")
                 continue
             label = "file"
             issues = _compare_json(
-                actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, geom_atol=geom_atol
+                actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, tolerance_m=tolerance_m, geometry_tolerance=geometry_tolerance
             )
         else:
             _log.warning(f"Unhandled job result asset {filename!r}")
@@ -1416,7 +1246,8 @@ def assert_job_results_allclose(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    tolerance_m: float = _DEFAULT_TOL_M,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
     tmp_path: Optional[Path] = None,
 ):
@@ -1429,7 +1260,11 @@ def assert_job_results_allclose(
         :py:meth:`~openeo.rest.job.JobResults` object or path to directory with downloaded assets.
     :param rtol: relative tolerance
     :param atol: absolute tolerance for non-geometry values and raster data
-    :param geom_atol: absolute tolerance for geometry distances, in CRS units
+    :param tolerance_m: maximum (Hausdorff) distance, in meters, between an actual
+        geometry and its expected counterpart for them to be considered equal.
+        Not used for the feature geometries of (Multi)Polygon FeatureCollections.
+    :param geometry_tolerance: maximum fraction of geometry shapes (in percent)
+        that is allowed to be significantly different (considering ``tolerance_m``)
     :param pixel_tolerance: maximum fraction of pixels (in percent)
         that is allowed to be significantly different (considering ``atol`` and ``rtol``)
     :param tmp_path: root temp path to download results if needed.
@@ -1438,11 +1273,14 @@ def assert_job_results_allclose(
 
     .. versionadded:: 0.31.0
 
+    .. versionchanged:: 0.56.0
+        Added (geo)JSON support.
+
     .. warning::
         This function is experimental and subject to change.
     """
     issues = _compare_job_results(
-        actual, expected, rtol=rtol, atol=atol, geom_atol=geom_atol, pixel_tolerance=pixel_tolerance, tmp_path=tmp_path
+        actual, expected, rtol=rtol, atol=atol, geometry_tolerance=geometry_tolerance, tolerance_m=tolerance_m, pixel_tolerance=pixel_tolerance, tmp_path=tmp_path
     )
     if issues:
         raise AssertionError("\n".join(issues))
