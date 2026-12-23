@@ -30,7 +30,8 @@ _log = logging.getLogger(__name__)
 
 _DEFAULT_RTOL = 1e-6
 _DEFAULT_ATOL = 1e-6
-_DEFAULT_GEOM_ATOL = 1e-6
+_DEFAULT_TOL_M = 0.001
+_DEFAULT_GEOMTOL = 0.0
 _DEFAULT_PIXELTOL = 0.0
 
 _PANDAS_UNNAMED_INDEX_COLUMN = re.compile(r"__index_level_\d+__")
@@ -499,30 +500,37 @@ def _pyarrow_decode_geometry(table: "pyarrow.Table", columns: List[str]):
     return geopandas.read_parquet(buffer)
 
 
-def _pyarrow_column_kind(arrow_type: "pyarrow.DataType") -> str:
-    """Classify an Arrow type as ``"integer"``, ``"float"``, ``"nested"`` (list, struct, map, ...) or ``"other"``."""
-    from pyarrow import types as pat
-
-    if pat.is_integer(arrow_type):
-        return "integer"
-    if pat.is_floating(arrow_type):
-        return "float"
-    if pat.is_nested(arrow_type):
-        return "nested"
-    return "other"
-
-
 def _pyarrow_comparison_kind(actual_type: "pyarrow.DataType", expected_type: "pyarrow.DataType") -> Optional[str]:
     """
     How the values of a column are to be compared, given its type in the actual and in the expected table:
 
     - ``"integer"``: integer in both tables: exact
-    - ``"float"``: float in both tables, or integer vs float: with tolerance
+    - ``"float"``: float/decimal in both tables, or mixed with integer: with tolerance
     - ``"nested"``: nested in at least one table: exact (and not usable to sort rows on)
     - ``"other"``: anything else (strings, bools, timestamps, ...): exact
     - ``None``: not comparable (numeric vs non-numeric)
+
+    Dictionary types are classified by their value type.
+    An all-null (``null`` type) column takes the kind of the other column.
     """
-    kinds = {_pyarrow_column_kind(actual_type), _pyarrow_column_kind(expected_type)}
+    from pyarrow import types as pat
+
+    def kind(arrow_type: "pyarrow.DataType") -> str:
+        if pat.is_dictionary(arrow_type):
+            arrow_type = arrow_type.value_type
+        if pat.is_null(arrow_type):
+            return "null"
+        if pat.is_integer(arrow_type):
+            return "integer"
+        if pat.is_floating(arrow_type) or pat.is_decimal(arrow_type):
+            return "float"
+        if pat.is_nested(arrow_type):
+            return "nested"
+        return "other"
+
+    kinds = {kind(actual_type), kind(expected_type)} - {"null"}
+    if not kinds:
+        return "other"  # All-null in both tables
     numeric = {"integer", "float"}
     if kinds <= numeric:
         return "integer" if kinds == {"integer"} else "float"
@@ -691,71 +699,106 @@ def _compare_pyarrow_values(
     return issues
 
 
+def _geometry_tolerance_in_crs_units(crs, tolerance_m: float = _DEFAULT_TOL_M) -> float:
+    """
+    Convert a geometry tolerance in metres to the units of the given CRS.
+    For an unknown CRS, ``tolerance_m`` can't be applied and the tolerance is set to 0.
+    """
+    if crs is None:
+        return 0.0  # Unknown unit: tolerance_m can't be applied
+    if crs.is_geographic:
+        return tolerance_m / 111_320  # Assumes degrees
+    return tolerance_m / crs.axis_info[0].unit_conversion_factor
+
+
+def _compare_pyarrow_geometry_column(
+    column: str,
+    actual_geometry,
+    expected_geometry,
+    *,
+    tolerance_m: float,
+    geometry_tolerance: float, 
+) -> List[str]:
+    """Compare the CRS and row values of one decoded geometry column."""
+    issues = []
+
+    # Compare CRS metadata first. Axis order is ignored because GeoParquet uses x/y order.
+    if not _pyarrow_crs_equal(actual_geometry.crs, expected_geometry.crs):
+        issues.append(
+            f"Geometry CRS mismatch for column {column!r}: "
+            f"{repr_truncate(str(actual_geometry.crs), width=200)} != "
+            f"{repr_truncate(str(expected_geometry.crs), width=200)}"
+        )
+
+    # Compare values by row.
+    actual_values, expected_values = actual_geometry.to_numpy(), expected_geometry.to_numpy()
+    distances = shapely.hausdorff_distance(actual_values, expected_values)
+
+    actual_null, expected_null = actual_geometry.isna().to_numpy(), expected_geometry.isna().to_numpy()
+    both_null = actual_null & expected_null
+
+    both_empty = actual_geometry.is_empty.to_numpy() & expected_geometry.is_empty.to_numpy()
+    same_type = actual_geometry.geom_type.to_numpy() == expected_geometry.geom_type.to_numpy()
+
+    max_distance = _geometry_tolerance_in_crs_units(expected_geometry.crs, tolerance_m)
+    close = both_null | (same_type & (both_empty | (distances <= max_distance)))
+
+    differing = numpy.flatnonzero(~close)
+    differing_percentage = len(differing) * 100 / len(close) if len(close) else 0.0
+
+    if differing_percentage > geometry_tolerance:
+        first = differing[0]
+        issues.append(
+            f"Column {column!r}: geometry difference exceeds tolerance "
+            f"(tolerance {tolerance_m} m = {max_distance:.6g} CRS units): "
+            f"{len(differing)} differing row(s) ({differing_percentage:.4g}% > {geometry_tolerance}%); "
+            f"first difference: row index {first}, Hausdorff distance={distances[first]:.6g}, "
+            f"actual type={None if actual_null[first] else actual_geometry.geom_type.iloc[first]!r}, "
+            f"expected type={None if expected_null[first] else expected_geometry.geom_type.iloc[first]!r}"
+        )
+
+    return issues
+
+
 def _compare_pyarrow_geometries(
     actual: "pyarrow.Table",
     expected: "pyarrow.Table",
     *,
     columns: List[str],
-    geom_atol: float,
+    tolerance_m: float,
+    geometry_tolerance: float,
 ) -> List[str]:
     """
     Compare geometry columns (CRS and values) of two row-aligned tables.
-    Geometries are equal if their Hausdorff distance is at most ``geom_atol`` (in units of the CRS).
+    Geometries are equal if their Hausdorff distance is at most ``tolerance_m`` metres.
     Columns with identical Arrow data and identical declared CRS are skipped without decoding.
     """
     actual_geo, expected_geo = map(_pyarrow_geo_columns_metadata, (actual, expected))
     missing = object()
 
-    # Fast path: skip columns that are byte-for-byte identical in Arrow
-    # and have the same CRS declared in the GeoParquet metadata (no need to decode them)
-    to_decode = [
-        col
-        for col in columns
+    # Fast path: skip columns that are identical in Arrow and share the same declared CRS.
+    columns_to_decode = [
+        col for col in columns
         if not (
             actual.column(col).equals(expected.column(col))
             and actual_geo[col].get("crs", missing) == expected_geo[col].get("crs", missing)
         )
     ]
-    if not to_decode:
+    if not columns_to_decode:
         return []
 
-    actual_gdf, expected_gdf = (_pyarrow_decode_geometry(table, to_decode) for table in (actual, expected))
+    # Compare the remaining geometry columns
+    actual_gdf, expected_gdf = (
+        _pyarrow_decode_geometry(table, columns_to_decode) for table in (actual, expected)
+    )
     issues = []
-    for col in to_decode:
+    for col in columns_to_decode:
         actual_geometry, expected_geometry = actual_gdf[col], expected_gdf[col]
-
-        # Same CRS (axis order is ignored, an unknown CRS only equals an unknown CRS)
-        if not _pyarrow_crs_equal(actual_geometry.crs, expected_geometry.crs):
-            issues.append(
-                f"Geometry CRS mismatch for column {col!r}:"
-                f" {repr_truncate(str(actual_geometry.crs), width=200)} != "
-                f"{repr_truncate(str(expected_geometry.crs), width=200)}"
+        issues.extend(
+            _compare_pyarrow_geometry_column(
+                col, actual_geometry, expected_geometry, tolerance_m=tolerance_m, geometry_tolerance=geometry_tolerance,
             )
-
-        # Geometry values: within ``geom_atol`` of each other, per row.
-        # Hausdorff distance is robust against differences in vertex count, ring start, ring orientation
-        # and part order, so no normalization is needed. It is NaN for null and empty geometries.
-        actual_values = actual_geometry.to_numpy()
-        expected_values = expected_geometry.to_numpy()
-        distances = shapely.hausdorff_distance(actual_values, expected_values)
-        actual_null = actual_geometry.isna().to_numpy()
-        expected_null = expected_geometry.isna().to_numpy()
-        both_null = actual_null & expected_null
-        both_empty = actual_geometry.is_empty.to_numpy() & expected_geometry.is_empty.to_numpy()
-        actual_types = actual_geometry.geom_type.to_numpy()
-        expected_types = expected_geometry.geom_type.to_numpy()
-        same_type = actual_types == expected_types
-        close = both_null | ((distances <= geom_atol) | both_empty) & same_type
-        if not close.all():
-            first = int(numpy.flatnonzero(~close)[0])
-            actual_type = None if actual_null[first] else actual_types[first]
-            expected_type = None if expected_null[first] else expected_types[first]
-            issues.append(
-                f"Column {col!r}: geometry difference exceeds tolerance (geometric atol {geom_atol}): "
-                f"{numpy.count_nonzero(~close)} differing row(s); "
-                f"first difference: row index {first}, Hausdorff distance={distances[first]:.6g}, "
-                f"actual type={actual_type!r}, expected type={expected_type!r}"
-            )
+        )
     return issues
 
 
@@ -765,31 +808,18 @@ def _compare_pyarrow_table(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    tolerance_m: float = _DEFAULT_TOL_M,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
 ) -> List[str]:
     """
-    Compare PyArrow tables (or paths to (Geo)Parquet or CSV files)
-    with tolerance and report mismatch issues (as strings).
+    Compare PyArrow tables or (Geo)Parquet/CSV files with tolerance.
+    Structure, row alignment and value mismatch details are handled by the
+    dedicated comparison helpers.
 
-    Checks that are done, in this order:
-
-    - Structure: same column names (column order is ignored), same row count,
-      each column numeric in both tables or in neither,
-      same geometry columns (as declared in the GeoParquet ``geo`` metadata).
-      If the structure differs, only these issues are reported and the values are not compared.
-    - Row alignment: if both tables have a ``feature_index`` column, rows are paired by sorting both tables
-      on the shortest prefix of ``feature_index``, ``date`` (if present) and the other
-      non-float, non-nested, non-geometry columns that identifies rows uniquely.
-      The original row order is kept if it matches these identifiers at least as well as the sorted order.
-      Without ``feature_index``, rows are paired by position.
-      If the rows are in a different order but are not uniquely identified, an issue is reported
-      and the values are not compared.
-    - Non-geometry columns: compared per column:
-      float columns (also int vs float) with ``rtol`` and ``atol`` (null and NaN are both "missing"),
-      all other columns (integers, strings, nested values like lists and structs, ...) for exact equality.
-    - Geometry columns (decoded with geopandas): the CRS must be equal (axis order is ignored),
-      geometries are equal if their Hausdorff distance is at most ``geom_atol`` (in units of the CRS),
-      so differences in vertex count, vertex order or part order are ignored.
+    - `_compare_pyarrow_table_structure`: validate table structure
+    - `_pyarrow_align_rows`: align rows
+    - `_compare_pyarrow_values`: compare non-geometry values
+    - `_compare_pyarrow_geometries`: compare geometry columns
 
     :return: list of issues (empty if no issues)
     """
@@ -799,19 +829,29 @@ def _compare_pyarrow_table(
     if issues := _compare_pyarrow_table_structure(actual, expected):
         return issues
 
-    # Align rows and compare values
+    # Align rows and decide column kinds for comparison
     geometry_cols = set(_pyarrow_geo_columns_metadata(expected))
     try:
         actual = _pyarrow_align_rows(actual, expected, geometry_cols=geometry_cols)
     except ValueError as e:
         return [str(e)]
-    value_cols = [col for col in expected.column_names if col not in geometry_cols]
+    # TODO add bbox covering column comparison
+    # "bbox" covering columns are derived from the geometries, so they are not compared exactly
+    covering_cols = {
+        meta["covering"]["bbox"]["xmin"][0]
+        for meta in _pyarrow_geo_columns_metadata(expected).values()
+        if "bbox" in meta.get("covering", {})
+    }
+    value_cols = [col for col in expected.column_names if col not in geometry_cols | covering_cols]
     geometry_columns = [col for col in expected.column_names if col in geometry_cols]
+    
     # Compare non-geometry columns
-    issues = _compare_pyarrow_values(actual, expected, columns=value_cols, rtol=rtol, atol=atol)
+    issues = _compare_pyarrow_values(
+        actual, expected, columns=value_cols, rtol=rtol, atol=atol
+    )
     # Compare geometry columns
     issues.extend(
-        _compare_pyarrow_geometries(actual, expected, columns=geometry_columns, geom_atol=geom_atol)
+        _compare_pyarrow_geometries(actual, expected, columns=geometry_columns, tolerance_m=tolerance_m, geometry_tolerance=geometry_tolerance)
     )
     return issues
 
@@ -822,7 +862,8 @@ def assert_pyarrow_table_allclose(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
+    tolerance_m: float = _DEFAULT_TOL_M,
 ):
     """
     Assert that two PyArrow ``Table`` instances are equal (with tolerance).
@@ -831,7 +872,10 @@ def assert_pyarrow_table_allclose(
     :param expected: expected or reference data, provided as PyArrow Table object or path to (Geo)Parquet or CSV file.
     :param rtol: relative tolerance
     :param atol: absolute tolerance for non-geometry values
-    :param geom_atol: absolute tolerance for geometry distances, in CRS units
+    :param tolerance_m: maximum (Hausdorff) distance, in meters, between an actual
+        geometry and its expected counterpart for them to be considered equal
+    :param geometry_tolerance: maximum fraction of geometry shapes (in percent)
+        that is allowed to be significantly different (considering ``tolerance_m``)
     :raises AssertionError: if not equal within the given tolerance
 
     .. versionadded:: 0.56.0
@@ -840,7 +884,7 @@ def assert_pyarrow_table_allclose(
         This function is experimental and subject to change.
     """
     issues = _compare_pyarrow_table(
-        actual=actual, expected=expected, rtol=rtol, atol=atol, geom_atol=geom_atol
+        actual=actual, expected=expected, rtol=rtol, atol=atol, tolerance_m=tolerance_m, geometry_tolerance=geometry_tolerance
     )
     if issues:
         raise AssertionError("\n".join(issues))
@@ -876,7 +920,8 @@ def _compare_job_results(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    tolerance_m: float = _DEFAULT_TOL_M,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
     tmp_path: Optional[Path] = None,
 ) -> List[str]:
@@ -919,7 +964,7 @@ def _compare_job_results(
         elif suffix in {".parquet", ".geoparquet", ".pq", ".gpq", ".csv"}:
             label = "file"
             issues = _compare_pyarrow_table(
-                actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, geom_atol=geom_atol
+                actual=actual_path, expected=expected_path, rtol=rtol, atol=atol, tolerance_m=tolerance_m, geometry_tolerance=geometry_tolerance
             )
         else:
             _log.warning(f"Unhandled job result asset {filename!r}")
@@ -1070,7 +1115,8 @@ def assert_job_results_allclose(
     *,
     rtol: float = _DEFAULT_RTOL,
     atol: float = _DEFAULT_ATOL,
-    geom_atol: float = _DEFAULT_GEOM_ATOL,
+    tolerance_m: float = _DEFAULT_TOL_M,
+    geometry_tolerance: float = _DEFAULT_GEOMTOL,
     pixel_tolerance: float = _DEFAULT_PIXELTOL,
     tmp_path: Optional[Path] = None,
 ):
@@ -1083,7 +1129,10 @@ def assert_job_results_allclose(
         :py:meth:`~openeo.rest.job.JobResults` object or path to directory with downloaded assets.
     :param rtol: relative tolerance
     :param atol: absolute tolerance for non-geometry values and raster data
-    :param geom_atol: absolute tolerance for geometry distances, in CRS units
+    :param tolerance_m: maximum (Hausdorff) distance, in meters, between an actual
+        geometry and its expected counterpart for them to be considered equal
+    :param geometry_tolerance: maximum fraction of geometry shapes (in percent)
+        that is allowed to be significantly different (considering ``tolerance_m``)
     :param pixel_tolerance: maximum fraction of pixels (in percent)
         that is allowed to be significantly different (considering ``atol`` and ``rtol``)
     :param tmp_path: root temp path to download results if needed.
@@ -1099,7 +1148,7 @@ def assert_job_results_allclose(
         This function is experimental and subject to change.
     """
     issues = _compare_job_results(
-        actual, expected, rtol=rtol, atol=atol, geom_atol=geom_atol, pixel_tolerance=pixel_tolerance, tmp_path=tmp_path
+        actual, expected, rtol=rtol, atol=atol, geometry_tolerance=geometry_tolerance, tolerance_m=tolerance_m, pixel_tolerance=pixel_tolerance, tmp_path=tmp_path
     )
     if issues:
         raise AssertionError("\n".join(issues))

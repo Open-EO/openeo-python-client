@@ -265,16 +265,19 @@ def expected_value_issue(column: str, actual, expected, tol: str = "rtol 1e-06, 
 
 
 def expected_geometry_issue(
-    atol: float = 1e-06,
+    tolerance_m: float = 0.001,
     row_index: int = 1,
     distance: str = "0.001",
     differing_rows: int = 1,
+    differing_percentage: float = 50.0,
     actual_type: Optional[str] = "Point",
     expected_type: Optional[str] = "Point",
 ) -> str:
+    tolerance_crs = tolerance_m / 111_320
     return (
-        f"Column 'geometry': geometry difference exceeds tolerance (geometric atol {atol}): "
-        f"{differing_rows} differing row(s); "
+        f"Column 'geometry': geometry difference exceeds tolerance "
+        f"(tolerance {tolerance_m} m = {tolerance_crs:.6g} CRS units): "
+        f"{differing_rows} differing row(s) ({differing_percentage:.4g}% > 0.0%); "
         f"first difference: row index {row_index}, Hausdorff distance={distance}, "
         f"actual type={actual_type!r}, expected type={expected_type!r}"
     )
@@ -441,52 +444,72 @@ class TestComparePyarrow:
         assert _compare_pyarrow_table(actual=actual, expected=expected) == []
 
     @pytest.mark.parametrize(
-        ["actual_geoms", "geom_atol", "expected_issue"],
+        ["actual_geoms", "tolerance_m", "expected_issue"],
         [
             pytest.param([shapely.geometry.Point(1, 1)] * 2, 1e-6, None, id="equal"),
             pytest.param(
                 [shapely.geometry.Point(1, 1), shapely.geometry.Point(1.001, 1)],
-                0.01,
+                111.32,
                 None,
-                id="atol-inside",
+                id="tolerance-inside",
             ),
             pytest.param(
                 [shapely.geometry.Point(1, 1), shapely.geometry.Point(1.001, 1)],
-                0.0001,
-                expected_geometry_issue(atol=0.0001),
-                id="atol-outside",
+                11.132,
+                expected_geometry_issue(tolerance_m=11.132),
+                id="tolerance-outside",
             ),
             pytest.param(
                 [shapely.geometry.Point(1, 1), None],
                 1e-6,
-                expected_geometry_issue(distance="nan", actual_type=None),
+                expected_geometry_issue(tolerance_m=1e-6, distance="nan", actual_type=None),
                 id="actual-null",
             ),
             pytest.param(
                 [shapely.geometry.Point(1, 1), shapely.geometry.Point()],
                 1e-6,
-                expected_geometry_issue(distance="nan"),
+                expected_geometry_issue(tolerance_m=1e-6, distance="nan"),
                 id="empty-vs-non-empty",
             ),
         ],
     )
-    def test_geometry(self, actual_geoms, geom_atol, expected_issue):
-        # Geometries are compared by coordinates within the geometry-specific absolute tolerance
+    def test_geometry(self, actual_geoms, tolerance_m, expected_issue):
+        # Geometries are compared by coordinates within a metre-based tolerance
         expected = make_geoparquet_table(["a", "b"], [shapely.geometry.Point(1, 1)] * 2)
         actual = make_geoparquet_table(["a", "b"], actual_geoms)
-        assert _compare_pyarrow_table(actual=actual, expected=expected, geom_atol=geom_atol) == (
+        assert _compare_pyarrow_table(actual=actual, expected=expected, tolerance_m=tolerance_m) == (
             [expected_issue] if expected_issue else []
         )
 
-    def test_geom_atol_is_independent_from_value_atol(self):
+    def test_geometry_tolerance(self):
+        expected = make_geoparquet_table(["a", "b"], [shapely.geometry.Point(1, 1)] * 2)
+        actual = make_geoparquet_table(
+            ["a", "b"], [shapely.geometry.Point(1, 1), shapely.geometry.Point(1.001, 1)]
+        )
+        assert_pyarrow_table_allclose(
+            actual=actual, expected=expected, tolerance_m=11.132, geometry_tolerance=50
+        )
+        with pytest.raises(AssertionError, match="50% > 49%"):
+            assert_pyarrow_table_allclose(
+                actual=actual, expected=expected, tolerance_m=11.132, geometry_tolerance=49
+            )
+
+    def test_tolerance_m_is_independent_from_value_atol(self):
         expected = make_geoparquet_table(["a"], [shapely.geometry.Point(1, 1)])
         actual = make_geoparquet_table(["a"], [shapely.geometry.Point(2, 1)])
         assert _compare_pyarrow_table(actual=actual, expected=expected, atol=1) == [
-            expected_geometry_issue(row_index=0, distance="1")
+            expected_geometry_issue(row_index=0, distance="1", differing_percentage=100.0)
         ]
         with pytest.raises(AssertionError, match="geometry difference exceeds tolerance"):
             assert_pyarrow_table_allclose(actual=actual, expected=expected, atol=1)
-        assert_pyarrow_table_allclose(actual=actual, expected=expected, geom_atol=1)
+        assert_pyarrow_table_allclose(actual=actual, expected=expected, tolerance_m=111_320)
+
+    @pytest.mark.parametrize("distance_m, close", [(0.0005, True), (0.002, False)])
+    def test_default_geometry_tolerance(self, distance_m, close):
+        expected = make_geoparquet_table(["a"], [shapely.geometry.Point(0, 0)])
+        actual = make_geoparquet_table(["a"], [shapely.geometry.Point(distance_m / 111_320, 0)])
+        issues = _compare_pyarrow_table(actual=actual, expected=expected)
+        assert bool(issues) is not close
 
     def test_identical_empty_geometries_with_different_wkb_encoding(self):
         empty = shapely.geometry.Point()
@@ -504,7 +527,7 @@ class TestComparePyarrow:
         expected = make_geoparquet_table(["a"], [shapely.geometry.Point(1, 1)])
         actual = make_geoparquet_table(["a"], [shapely.geometry.MultiPoint([(1, 1)])])
         assert _compare_pyarrow_table(actual=actual, expected=expected) == [
-            expected_geometry_issue(row_index=0, distance="0", actual_type="MultiPoint")
+            expected_geometry_issue(row_index=0, distance="0", differing_percentage=100.0, actual_type="MultiPoint")
         ]
 
     def test_multiple_geometry_differences_report_count_and_first_row(self):
@@ -516,13 +539,13 @@ class TestComparePyarrow:
             [shapely.geometry.Point(0, 0), shapely.geometry.Point(1, 0), shapely.geometry.Point(2, 0)],
         )
         assert _compare_pyarrow_table(actual=actual, expected=expected) == [
-            expected_geometry_issue(row_index=1, distance="1", differing_rows=2)
+            expected_geometry_issue(row_index=1, distance="1", differing_rows=2, differing_percentage=200 / 3)
         ]
 
     @pytest.mark.parametrize(
         ["actual_geoms", "expected_issue"],
         [
-            pytest.param([shapely.geometry.Point(1.0000005, 1), None], None, id="null-equal"),
+            pytest.param([shapely.geometry.Point(1.000000001, 1), None], None, id="null-equal"),
             pytest.param(
                 [shapely.geometry.Point(1, 1)] * 2,
                 expected_geometry_issue(distance="nan", expected_type=None),
@@ -1291,7 +1314,7 @@ class TestAssertJobResults:
         ):
             assert_job_results_allclose(actual=actual_dir, expected=expected_dir, tmp_path=tmp_path)
         assert_job_results_allclose(
-            actual=actual_dir, expected=expected_dir, tmp_path=tmp_path, geom_atol=2
+            actual=actual_dir, expected=expected_dir, tmp_path=tmp_path, tolerance_m=222_640
         )
 
     def test_allclose_parquet_missing_pyarrow(self, tmp_path, actual_dir, expected_dir, parquet_table, monkeypatch):
