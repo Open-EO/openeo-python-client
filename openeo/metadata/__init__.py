@@ -22,6 +22,7 @@ import pystac.extensions.item_assets
 
 from openeo.api.process import Parameter
 from openeo.internal.jupyter import render_component
+from openeo.metadata._crs import auto_utm_epsg, is_auto_utm_crs, reproject_bounds
 from openeo.metadata._extents import NumericalInterval, _EmptyExtent, _NonConcreteExtent
 from openeo.rest.models.general import Link
 from openeo.util import BBoxDict, Rfc3339, deep_get, normalize_crs_or_passthrough
@@ -219,20 +220,33 @@ class SpatialDimensionsXY(NamedTuple):
         # TODO: support more types and forms of the extent (geometries, etc.) ... e.g. using the BBoxDict factories?
         if bbox := BBoxDict.try_from_dict(extent):
             bbox_crs = bbox.get("crs", SpatialDimension.DEFAULT_CRS)
-            if bbox_crs == normalize_crs_or_passthrough(self.x.crs) and bbox_crs == normalize_crs_or_passthrough(
-                self.y.crs
-            ):
+            x_crs = normalize_crs_or_passthrough(self.x.crs)
+            y_crs = normalize_crs_or_passthrough(self.y.crs)
+            antimeridian_crossing = bbox_crs == 4326 and bbox["west"] > bbox["east"]
+            if bbox_crs == x_crs and bbox_crs == y_crs:
                 # No reprojection needed
                 extent_x = bbox["west"], bbox["east"]
                 extent_y = bbox["south"], bbox["north"]
 
-                if bbox_crs == 4326 and bbox["west"] > bbox["east"]:
+                if antimeridian_crossing:
                     # TODO: proper detection and handling of antimeridian crossing
                     extent_x = _NonConcreteExtent(reason="unsupported: antimeridian crossing")
+            elif is_auto_utm_crs(self.x.crs) and is_auto_utm_crs(self.y.crs) and not antimeridian_crossing:
+                return self._filter_bbox_auto_utm(bbox)
             else:
-                # TODO: reproject
-                extent_x = _NonConcreteExtent(reason="unsupported: reprojection")
-                extent_y = _NonConcreteExtent(reason="unsupported: reprojection")
+                bounds = None
+                if x_crs == y_crs and not antimeridian_crossing:
+                    bounds = reproject_bounds(
+                        (bbox["west"], bbox["south"], bbox["east"], bbox["north"]),
+                        source_crs=bbox_crs,
+                        target_crs=x_crs,
+                    )
+                if bounds:
+                    extent_x = bounds[0], bounds[2]
+                    extent_y = bounds[1], bounds[3]
+                else:
+                    extent_x = _NonConcreteExtent(reason="unsupported: reprojection")
+                    extent_y = _NonConcreteExtent(reason="unsupported: reprojection")
         elif isinstance(extent, _EmptyExtent):
             extent_x, extent_y = _EmptyExtent(), _EmptyExtent()
         elif isinstance(extent, _NonConcreteExtent):
@@ -244,6 +258,58 @@ class SpatialDimensionsXY(NamedTuple):
         return SpatialDimensionsXY(
             x=self.x.filter_extent(extent=extent_x),
             y=self.y.filter_extent(extent=extent_y),
+        )
+
+    def _filter_bbox_auto_utm(self, bbox: BBoxDict) -> SpatialDimensionsXY:
+        """
+        Filter on bounding box, for spatial dimensions in the special "auto UTM" CRS ("AUTO:42001"),
+        resolved to the concrete UTM zone of the center of the (filtered) extent,
+        like openEO backends typically do.
+
+        Note that the extent of such dimensions is assumed to be in lon/lat degrees
+        (like typically provided by backends, as a concrete UTM extent would be meaningless in this case).
+        """
+        lonlat = reproject_bounds(
+            (bbox["west"], bbox["south"], bbox["east"], bbox["north"]),
+            source_crs=bbox.get("crs", SpatialDimension.DEFAULT_CRS),
+            target_crs=4326,
+        )
+        x_interval = NumericalInterval.try_from(self.x.extent)
+        y_interval = NumericalInterval.try_from(self.y.extent)
+        if lonlat is None or x_interval is None or y_interval is None:
+            return SpatialDimensionsXY(
+                x=self.x.filter_extent(extent=_NonConcreteExtent(reason="unsupported: reprojection")),
+                y=self.y.filter_extent(extent=_NonConcreteExtent(reason="unsupported: reprojection")),
+            )
+
+        x_interval = x_interval.intersection(NumericalInterval(lonlat[0], lonlat[2]))
+        y_interval = y_interval.intersection(NumericalInterval(lonlat[1], lonlat[3]))
+        if isinstance(x_interval, _EmptyExtent) or isinstance(y_interval, _EmptyExtent):
+            return SpatialDimensionsXY(
+                x=self.x.filter_extent(extent=_EmptyExtent()),
+                y=self.y.filter_extent(extent=_EmptyExtent()),
+            )
+
+        epsg = auto_utm_epsg(lon=(x_interval.start + x_interval.end) / 2, lat=(y_interval.start + y_interval.end) / 2)
+        utm = reproject_bounds(
+            (x_interval.start, y_interval.start, x_interval.end, y_interval.end), source_crs=4326, target_crs=epsg
+        )
+        if utm is None:
+            return SpatialDimensionsXY(
+                x=self.x.filter_extent(extent=_NonConcreteExtent(reason="unsupported: reprojection")),
+                y=self.y.filter_extent(extent=_NonConcreteExtent(reason="unsupported: reprojection")),
+            )
+        if bbox.get("crs") == epsg:
+            # Avoid inflation from the round trip reprojection (through lon/lat)
+            utm = (
+                max(utm[0], bbox["west"]),
+                max(utm[1], bbox["south"]),
+                min(utm[2], bbox["east"]),
+                min(utm[3], bbox["north"]),
+            )
+        return SpatialDimensionsXY(
+            x=self.x._clone_and_update(extent=NumericalInterval(utm[0], utm[2]), crs=epsg, size=None),
+            y=self.y._clone_and_update(extent=NumericalInterval(utm[1], utm[3]), crs=epsg, size=None),
         )
 
 
