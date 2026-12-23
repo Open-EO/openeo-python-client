@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Avoid non-actionable warnings about missing STAC cube dimensions or band metadata and unordered item assets. ([#1004](https://github.com/Open-EO/openeo-python-client/issues/1004))
+
 
 ## [0.55.1] - 2026-12-03
 

@@ -753,7 +753,7 @@ class TestCollectionMetadata:
                 )
             ],
         )
-        assert logs == ["No cube:dimensions metadata", "Assuming name 'bands' for anonymous band dimension."]
+        assert logs == ["Assuming name 'bands' for anonymous band dimension."]
 
     @pytest.mark.parametrize(
         "summaries",
@@ -1608,6 +1608,7 @@ class TestCubeMetadata:
 
 
 class TestStacMetadataParser:
+
     @pytest.mark.parametrize(
         "test_stac, expected",
         [
@@ -1673,11 +1674,10 @@ class TestStacMetadataParser:
             (
                 False,
                 [
-                    "Deriving band listing from unordered `item_assets`",
                     "Using 'eo:bands' metadata, but STAC extension eo was not declared.",
                 ],
             ),
-            (True, ["Deriving band listing from unordered `item_assets`"]),
+            (True, []),
         ],
     )
     def test_metadata_from_stac_collection_bands_from_item_assets(
@@ -2662,7 +2662,7 @@ class TestStacMetadataParser:
                     },
                 ),
                 ["B03", "B02", "B04"],
-                ["Deriving band listing from unordered `item_assets`"],
+                [],
             ),
             (
                 # STAC 1.0, with "eo" extension used for band metadata, but not declared
@@ -2678,7 +2678,6 @@ class TestStacMetadataParser:
                 ),
                 ["B03", "B02", "B04"],
                 [
-                    "Deriving band listing from unordered `item_assets`",
                     "Using 'eo:bands' metadata, but STAC extension eo was not declared.",
                 ],
             ),
@@ -2692,7 +2691,7 @@ class TestStacMetadataParser:
                     },
                 ),
                 ["B03", "B02", "B04"],
-                ["Deriving band listing from unordered `item_assets`"],
+                [],
             ),
             (
                 # STAC 1.1 Collection with "eo" extension based band metadata
@@ -2707,7 +2706,7 @@ class TestStacMetadataParser:
                     },
                 ),
                 ["B03", "B02", "B04"],
-                ["Deriving band listing from unordered `item_assets`"],
+                [],
             ),
             (
                 # STAC 1.1 Collection with "eo" extension based band metadata
@@ -2722,7 +2721,7 @@ class TestStacMetadataParser:
                     },
                 ),
                 [None, "B02", "B04"],
-                ["Deriving band listing from unordered `item_assets`"],
+                [],
             ),
         ],
     )
