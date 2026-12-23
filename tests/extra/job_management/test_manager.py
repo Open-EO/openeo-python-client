@@ -7,7 +7,6 @@ import re
 import threading
 import time
 from pathlib import Path
-from time import sleep
 from typing import Union
 from unittest import mock
 
@@ -347,10 +346,14 @@ class TestMultiBackendJobManager:
         job_db = CsvJobDatabase(job_db_path).initialize_from_df(df)
 
         job_manager.start_job_thread(start_job=self._create_year_job, job_db=job_db)
-        # Trigger context switch to job thread
-        # TODO: better way than sleeping to make sure the job thread does all its work?
-        sleep(2)
-        job_manager.stop_job_thread()
+        try:
+            # The job thread ends by itself when all jobs are done and their results are processed.
+            # Wait for that, with a generous deadline, instead of sleeping a fixed time,
+            # which is too short on a slow (e.g. Windows CI) runner (#825).
+            job_manager._thread.join(timeout=30)
+            assert not job_manager._thread.is_alive()
+        finally:
+            job_manager.stop_job_thread()
         # TODO #645 how to collect stats with the threaded run_job?
         assert sleep_mock.call_count > 10
 
