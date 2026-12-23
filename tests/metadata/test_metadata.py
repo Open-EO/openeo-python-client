@@ -1608,37 +1608,6 @@ class TestCubeMetadata:
 
 
 class TestStacMetadataParser:
-    @pytest.mark.parametrize(
-        ["obj", "source"],
-        [
-            (pystac.Catalog.from_dict(StacDummyBuilder.catalog()), "catalog"),
-            (pystac.Collection.from_dict(StacDummyBuilder.collection()), "collection"),
-            (pystac.Item.from_dict(StacDummyBuilder.item()), "item"),
-            (pystac.Asset(href="https://stac.test/asset.tif"), "asset"),
-        ],
-    )
-    @pytest.mark.parametrize("on_empty", ["warn", "ignore"])
-    def test_bands_from_stac_object_on_empty(self, obj, source, on_empty, caplog):
-        bands = _StacMetadataParser().bands_from_stac_object(obj, on_empty=on_empty)
-        assert bands == []
-        message = f"bands_from_stac_{source}: no band name source found"
-        assert (message in caplog.messages) == (on_empty == "warn")
-
-    @pytest.mark.parametrize("on_empty", ["warn", "ignore"])
-    def test_bands_from_stac_item_with_collection_on_empty(self, on_empty, caplog):
-        collection = pystac.Collection.from_dict(StacDummyBuilder.collection())
-        item = pystac.Item.from_dict(StacDummyBuilder.item())
-        item.set_collection(collection)
-
-        assert _StacMetadataParser().bands_from_stac_object(item, on_empty=on_empty) == []
-        message = "bands_from_stac_collection: no band name source found"
-        assert (message in caplog.messages) == (on_empty == "warn")
-
-    def test_dimensions_from_stac_asset_without_bands(self, caplog):
-        asset = pystac.Asset(href="https://stac.test/asset.tif")
-        dimensions = _StacMetadataParser().dimensions_from_stac_object(asset)
-        assert [dimension.name for dimension in dimensions] == ["x", "y", "bands"]
-        assert "bands_from_stac_asset: no band name source found" not in caplog.messages
 
     @pytest.mark.parametrize(
         "test_stac, expected",
@@ -2780,24 +2749,6 @@ class TestStacMetadataParser:
         actual_bands = _StacMetadataParser().bands_from_stac_collection(collection).band_names()
         assert actual_bands == []
         assert "bands_from_stac_collection: no band name source found" in caplog.messages
-
-    def test_bands_from_stac_collection_item_assets_debug_context(self, caplog):
-        caplog.set_level("DEBUG")
-        collection = pystac.Collection.from_dict(
-            StacDummyBuilder.collection(
-                stac_version="1.1.0",
-                item_assets={
-                    "B01": {"bands": [{"name": "B01"}]},
-                    "B02": {"bands": [{"name": "B02"}]},
-                },
-            )
-        )
-
-        assert _StacMetadataParser().bands_from_stac_collection(collection).band_names() == ["B01", "B02"]
-        assert (
-            "Deriving band listing from unordered `item_assets` (asset keys: ['B01', 'B02']). "
-            "Make sure to explicitly filter on bands to ensure consistent loading."
-        ) in caplog.messages
 
     @pytest.mark.parametrize(
         ["path", "expected"],

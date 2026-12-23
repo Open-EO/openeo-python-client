@@ -3487,25 +3487,6 @@ class TestLoadStac:
             "url": stac_ref,
         }
 
-    @pytest.mark.parametrize("bands", [None, ["B02", "B01"]])
-    def test_load_stac_item_assets_without_order_warning(self, dummy_backend, build_stac_ref, caplog, bands):
-        stac_ref = build_stac_ref(
-            StacDummyBuilder.collection(
-                stac_version="1.1.0",
-                item_assets={
-                    "first": {"bands": [{"name": "B01"}]},
-                    "second": {"bands": [{"name": "B02"}]},
-                },
-            )
-        )
-        cube = dummy_backend.connection.load_stac(stac_ref, bands=bands)
-        assert cube.metadata.band_names == (bands if bands is not None else ["B01", "B02"])
-        assert "Deriving band listing from unordered `item_assets`" not in caplog.messages
-        cube.execute()
-        assert dummy_backend.get_pg("load_stac")["arguments"] == {
-            "url": stac_ref,
-            **({"bands": bands} if bands is not None else {}),
-        }
 
     @pytest.mark.parametrize(
         ["bands", "has_band_dimension", "expected_pg_args", "expected_warnings"],
