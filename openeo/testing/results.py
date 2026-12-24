@@ -6,16 +6,19 @@ import json
 import logging
 import re
 import tempfile
+import urllib.parse
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Iterable, Iterator, List, NamedTuple, Optional, Set, Union
 
 import numpy
+import requests
 import xarray
 import xarray.testing
 from xarray import DataArray
 
 from openeo.rest.job import DEFAULT_JOB_RESULTS_FILENAME, BatchJob, JobResults
 from openeo.util import repr_truncate
+from openeo.utils.http import session_with_retries
 
 _log = logging.getLogger(__name__)
 
@@ -158,13 +161,26 @@ def _compare_xarray_dataarray_xy(
         total_pixel_count = expected_as_float.sel(indexers).count().item()
         diff_pixel_count = diff_data.count().item()
 
+        key = name + ": " if name else ""
+        key += ",".join([f"{k} {str(v1)}" for k, v1 in indexers.items()])
+
+        # Detect and report pixels that are NaN (nodata) in actual or expected, but not both.
+        actual_slice = actual_as_float.sel(indexers=indexers)
+        expected_slice = expected_as_float.sel(indexers=indexers)
+        nodata_mismatch = actual_slice.isnull() != expected_slice.isnull()
+        nodata_mismatch_count = int(nodata_mismatch.sum().item())
+        if nodata_mismatch_count > 0:
+            total_size = expected_slice.size
+            nodata_mismatch_percentage = round(nodata_mismatch_count * 100 / total_size, 1)
+            issues.append(
+                f"{key}: nodata (NaN) mismatch: {nodata_mismatch_count}/{total_size} pixels ({nodata_mismatch_percentage}%)"
+            )
+
         if diff_pixel_count > 0:
             diff_pixel_percentage = round(diff_pixel_count * 100 / total_pixel_count, 1)
             diff_mean = round(diff_data.mean().item(), 2)
             diff_var = round(diff_data.var().item(), 2)
 
-            key = name + ": " if name else ""
-            key += ",".join([f"{k} {str(v1)}" for k, v1 in indexers.items()])
             issues.append(
                 f"{key}: value difference exceeds tolerance (rtol {rtol}, atol {atol}), min:{diff_data.min().data}, max: {diff_data.max().data}, mean: {diff_mean}, var: {diff_var}"
             )
@@ -207,6 +223,9 @@ def _compare_xarray_dataarray(
     - (optional) Check fraction of mismatching pixels (difference exceeding some tolerance).
       If fraction is below a given threshold, ignore these mismatches in subsequent comparisons.
       If fraction is above the threshold, report this issue.
+    - Check fraction of pixels that are nodata (NaN) in actual or expected, but not both.
+      If fraction is below the ``pixel_tolerance`` threshold, ignore these mismatches in subsequent comparisons.
+      If fraction is above the threshold, report this issue.
     - Compare actual and expected data with `xarray.testing.assert_allclose` and specified tolerances.
 
     :return: list of issues (empty if no issues)
@@ -240,10 +259,35 @@ def _compare_xarray_dataarray(
         issues.append(f"Shape mismatch: {actual.shape} != {expected.shape}")
     compatible = len(issues) == 0
     is_numerical_data = numpy.issubdtype(actual.dtype, numpy.number) and numpy.issubdtype(expected.dtype, numpy.number)
+
+    # Detect pixels that are NaN (nodata) in actual or expected, but not both,
+    # and report this as a separate issue (before doing the overall value comparison).
+    nodata_mismatch = None
+    if compatible and is_numerical_data:
+        actual_isnull = actual.isnull()
+        expected_isnull = expected.isnull()
+        nodata_mismatch = actual_isnull != expected_isnull
+        nodata_mismatch_count = int(nodata_mismatch.sum().item())
+        if nodata_mismatch_count > 0:
+            total_pixel_count = nodata_mismatch.size
+            nodata_mismatch_percentage = nodata_mismatch_count * 100 / total_pixel_count
+            if nodata_mismatch_percentage > pixel_tolerance:
+                only_actual = int((actual_isnull & ~expected_isnull).sum().item())
+                only_expected = int((expected_isnull & ~actual_isnull).sum().item())
+                key = f"{name}: " if name else ""
+                issues.append(
+                    f"{key}Nodata (NaN) mismatch: {nodata_mismatch_count}/{total_pixel_count} pixels"
+                    f" ({nodata_mismatch_percentage:.4g}% > {pixel_tolerance}%):"
+                    f" {only_actual} NaN only in actual, {only_expected} NaN only in expected"
+                )
+
     try:
         if pixel_tolerance and compatible and is_numerical_data:
             threshold = abs(expected * rtol) + atol
-            bad_pixels = abs(actual * 1.0 - expected * 1.0) > threshold
+            value_mismatch = abs(actual * 1.0 - expected * 1.0) > threshold
+            # Nodata (NaN) mismatches are not picked up by the `value_mismatch` comparison above
+            # (as NaN comparisons are always `False`), so include them explicitly here.
+            bad_pixels = value_mismatch | nodata_mismatch
             percentage_bad_pixels = bad_pixels.mean().item() * 100
             assert (
                 percentage_bad_pixels <= pixel_tolerance
@@ -465,14 +509,110 @@ def _compare_job_results(
     return all_issues
 
 
-_EODATA_SAFE_REGEX = re.compile(r"/eodata/.*/([^/]+).SAFE")
+class _ProductRef(NamedTuple):
+    item_id: str
+    collection_id: Optional[str] = None
 
 
-def _normalize_derived_from(derived_from: str) -> str:
-    """Normalize derived from links for better signal-to-noise ratio in comparisons."""
-    if match := _EODATA_SAFE_REGEX.match(derived_from):
-        return match.group(1)
-    return derived_from
+class _DerivedFrom:
+    """
+    Helper to extract "derived_from" product references.
+
+    Supports:
+
+    - legacy style where "href" is not a URL but a direct product reference:
+
+        "links": [
+          {"rel": "derived_from", "href": "NDVI300_20250921_V3"},
+          {"rel": "derived_from", "href": "NDVI300_20250927_V3"},
+          ...
+
+    - STAC ItemCollection references:
+
+        "links": [
+          {
+            "rel": "derived_from",
+            "href": "https://openeo.example.com/.../stac-item-collection-loadcollection1.json",
+            "type": "application/geo+json"
+          },
+          ...
+    """
+
+    _EODATA_SAFE_REGEX = re.compile(r"/eodata/.*/([^/]+).SAFE")
+
+    def __init__(self, retry=None):
+        self._request_session: requests.Session = session_with_retries(retry)
+
+    def from_links(self, links: Iterable[dict], base: Union[str, Path, None] = None) -> Iterable[_ProductRef]:
+        """
+        Extract product references from a list of link objects
+        (e.g. as part of result metadata).
+
+        :param links: list of link objects (with at least a "rel" and "href" field)
+        :param base: base URL/path to the metadata document to use as anchor to resolve relative references
+        """
+        for link in links:
+            if link["rel"] == "derived_from":
+                yield from self._from_href(href=link["href"], base=base)
+
+    def _from_href(self, href: str, base: Union[str, Path, None] = None) -> Iterable[_ProductRef]:
+        parsed = urllib.parse.urlparse(href)
+        if parsed.scheme in ["http", "https"]:
+            # Full URL to external resource
+            return self._from_url(url=href)
+        elif parsed.scheme in ["file"]:
+            # Explicit file:/// reference (assumed to be local)
+            return self._from_path(parsed.path)
+        elif (
+            parsed.scheme == ""
+            and base
+            and (href.startswith("./") or href.endswith(".json") or href.endswith(".geojson"))
+        ):
+            # Path relative to (local) metadata file
+            # Note that the heuristics for triggering this code path
+            # can not be more generic/straightforward currently
+            # because the support for legacy "derived_from" style
+            if isinstance(base, str) and urllib.parse.urlparse(base).scheme in ["http", "https"]:
+                return self._from_url(url=urllib.parse.urljoin(base, href))
+            else:
+                return self._from_path(Path(base).parent / href)
+        else:
+            # Legacy style: use href as is
+            return [_ProductRef(item_id=self._normalize_legacy_derived_from(href))]
+
+    def _from_url(self, url: str) -> Iterable[_ProductRef]:
+        try:
+            resp = self._request_session.get(url)
+            resp.raise_for_status()
+            doc = resp.json()
+            return self._from_json_document(doc=doc, doc_ref=url)
+        except Exception as e:
+            _log.warning(f"Failed to get/parse 'derived_from' document {url=}: {e=}")
+            # Handle URL as id
+            return [_ProductRef(item_id=url)]
+
+    def _from_path(self, path: Union[str, Path]) -> Iterable[_ProductRef]:
+        with open(path) as f:
+            doc = json.load(f)
+        return self._from_json_document(doc=doc, doc_ref=path)
+
+    def _from_json_document(self, doc: dict, doc_ref: Union[str, Path] = "<unknown>") -> Iterable[_ProductRef]:
+        if (
+            # Check for being STAC ItemCollection: a FeatureCollection with STAC items
+            doc.get("type") == "FeatureCollection"
+            and (features := doc.get("features", []))
+            and "stac_version" in features[0]
+        ):
+            return set(_ProductRef(item_id=f["id"], collection_id=f.get("collection")) for f in features)
+        else:
+            raise ValueError(f"Unsupported document at {doc_ref=}")
+
+    @classmethod
+    def _normalize_legacy_derived_from(cls, ref: str) -> str:
+        """Normalize legacy `derived_from` (fake) HREFs for better signal-to-noise ratio in comparisons."""
+        if match := cls._EODATA_SAFE_REGEX.match(ref):
+            return match.group(1)
+        return ref
 
 
 def _compare_job_result_metadata(
@@ -484,13 +624,8 @@ def _compare_job_result_metadata(
     expected_metadata = _load_json(expected)
 
     # Check "derived_from" links
-    actual_derived_from = set(
-        _normalize_derived_from(k["href"]) for k in actual_metadata.get("links", []) if k["rel"] == "derived_from"
-    )
-    expected_derived_from = set(
-        _normalize_derived_from(k["href"]) for k in expected_metadata.get("links", []) if k["rel"] == "derived_from"
-    )
-
+    actual_derived_from = set(_DerivedFrom().from_links(actual_metadata["links"], base=actual))
+    expected_derived_from = set(_DerivedFrom().from_links(expected_metadata["links"], base=expected))
     if actual_derived_from != expected_derived_from:
         actual_only = actual_derived_from - expected_derived_from
         expected_only = expected_derived_from - actual_derived_from

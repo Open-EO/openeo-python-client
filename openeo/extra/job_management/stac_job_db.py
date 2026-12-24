@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import concurrent.futures
 import datetime
 import logging
@@ -7,11 +9,17 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pystac
-import pystac_client
 import requests
 from shapely.geometry import mapping, shape
 
 from openeo.extra.job_management import JobDatabaseInterface, MultiBackendJobManager
+
+try:
+    # Optional dependecy
+    import pystac_client
+except ImportError:
+    pass
+
 
 _log = logging.getLogger(__name__)
 
@@ -63,6 +71,8 @@ class STACAPIJobDatabase(JobDatabaseInterface):
         # If the user doesn't specify the item_id column, we will use the index.
         if "item_id" not in df.columns:
             df = df.reset_index(names=["item_id"])
+        # STAC item ids must be strings (e.g. integer index values are rejected by the STAC API).
+        df["item_id"] = df["item_id"].astype(str)
         return df
 
     def initialize_from_df(self, df: pd.DataFrame, *, on_exists: str = "error"):

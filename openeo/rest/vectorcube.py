@@ -13,7 +13,7 @@ from openeo.api.process import Parameter
 from openeo.internal.documentation import openeo_process
 from openeo.internal.graph_building import PGNode
 from openeo.internal.warnings import legacy_alias
-from openeo.metadata import CollectionMetadata, CubeMetadata, Dimension
+from openeo.metadata import CubeMetadata, Dimension
 from openeo.rest import (
     DEFAULT_JOB_STATUS_POLL_CONNECTION_RETRY_INTERVAL,
     DEFAULT_JOB_STATUS_POLL_INTERVAL_MAX,
@@ -52,21 +52,33 @@ class VectorCube(_ProcessGraphAbstraction):
         super().__init__(pgnode=graph, connection=connection)
         self.metadata = metadata
 
+    def _repr_html_(self) -> str:
+        # Assumption: upstream _repr_html_ gives process graph representation
+        html = graph_html = super()._repr_html_()
+
+        if isinstance(self.metadata, CubeMetadata):
+            metadata_html = self.metadata._repr_html_()
+            html = f"""
+                <details open><summary>Metadata</summary>{metadata_html}</details>
+                <details><summary>Process Graph</summary>{graph_html}</details>
+            """
+
+        return html
+
     @classmethod
-    def _build_metadata(cls, add_properties: bool = False) -> CollectionMetadata:
-        """Helper to build a (minimal) `CollectionMetadata` object."""
+    def _build_metadata(cls, add_properties: bool = False) -> CubeMetadata:
+        """Helper to build a (minimal) `CubeMetadata` object."""
         # Vector cubes have at least a "geometry" dimension
         dimensions = [Dimension(name="geometry", type="geometry")]
         if add_properties:
             dimensions.append(Dimension(name="properties", type="other"))
-        # TODO #464: use a more generic metadata container than "collection" metadata
-        return CollectionMetadata(metadata={}, dimensions=dimensions)
+        return CubeMetadata(dimensions=dimensions)
 
     def process(
         self,
         process_id: str,
         arguments: dict = None,
-        metadata: Optional[CollectionMetadata] = None,
+        metadata: Optional[CubeMetadata] = None,
         namespace: Optional[str] = None,
         **kwargs,
     ) -> VectorCube:

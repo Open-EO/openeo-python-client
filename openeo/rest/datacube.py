@@ -48,10 +48,11 @@ from openeo.internal.processes.parse import Process
 from openeo.internal.warnings import UserDeprecationWarning, deprecated, legacy_alias
 from openeo.metadata import (
     Band,
-    CollectionMetadata,
     CubeMetadata,
+    _EstimatedSize,
     metadata_from_stac,
 )
+from openeo.metadata._estimates import StacSizeEstimator, with_estimated_dimension_sizes
 from openeo.rest import (
     DEFAULT_JOB_STATUS_POLL_CONNECTION_RETRY_INTERVAL,
     DEFAULT_JOB_STATUS_POLL_INTERVAL_MAX,
@@ -86,6 +87,18 @@ if typing.TYPE_CHECKING:
 # Sentinel value for arguments that are unset (when `None` has a different meaning)
 _UNSET = object()
 
+# Dimension names that conventionally correspond to a specific dimension type.
+_DIMENSION_NAME_TYPES = {
+    "bands": "bands",
+    "x": "spatial",
+    "y": "spatial",
+    "z": "spatial",
+    "t": "temporal",
+    "time": "temporal",
+    "temporal": "temporal",
+    "geometry": "geometry",
+}
+
 
 log = logging.getLogger(__name__)
 
@@ -106,10 +119,42 @@ class DataCube(_ProcessGraphAbstraction):
     _DEFAULT_RASTER_FORMAT = "GTiff"
 
     def __init__(
-        self, graph: PGNode, connection: Optional[Connection] = None, metadata: Optional[CollectionMetadata] = None
+        self,
+        graph: PGNode,
+        *,
+        connection: Optional[Connection] = None,
+        metadata: Optional[CubeMetadata] = None,
     ):
         super().__init__(pgnode=graph, connection=connection)
-        self.metadata: Optional[CollectionMetadata] = metadata
+        self.metadata: Optional[CubeMetadata] = metadata
+
+    def _repr_html_(self) -> str:
+        # Assumption: upstream _repr_html_ gives process graph representation
+        html = graph_html = super()._repr_html_()
+
+        if isinstance(self.metadata, CubeMetadata):
+            metadata_html = self.metadata._repr_html_()
+            html = f"""
+                <details open><summary>Metadata</summary>{metadata_html}</details>
+                <details><summary>Process Graph</summary>{graph_html}</details>
+            """
+
+        return html
+
+    def _metadata_with_temporal_size(
+        self, *, size: Union[int, _EstimatedSize, None], dimension: Optional[str] = None
+    ) -> Optional[CubeMetadata]:
+        """
+        Metadata of this cube, with given size (or no size with ``size=None``)
+        for the (given or else the) temporal dimension
+        (for operations that change the temporal labels).
+        """
+        # TODO move this logic to CubeMetadata (decouple from DataCube)
+        if not self.metadata:
+            return None
+        if dimension is None and self.metadata.has_temporal_dimension():
+            dimension = self.metadata.temporal_dimension.name
+        return self.metadata._with_dimension_size(name=dimension, size=size) if dimension else self.metadata
 
     def process(
         self,
@@ -137,7 +182,7 @@ class DataCube(_ProcessGraphAbstraction):
 
     graph_add_node = legacy_alias(process, "graph_add_node", since="0.1.1")
 
-    def process_with_node(self, pg: PGNode, metadata: Optional[CollectionMetadata] = None) -> DataCube:
+    def process_with_node(self, pg: PGNode, metadata: Optional[CubeMetadata] = None) -> DataCube:
         """
         Generic helper to create a new DataCube by applying a process (given as process graph node)
 
@@ -234,9 +279,25 @@ class DataCube(_ProcessGraphAbstraction):
         }
         if isinstance(collection_id, Parameter):
             fetch_metadata = False
-        metadata: Optional[CollectionMetadata] = (
-            connection.collection_metadata(collection_id) if connection and fetch_metadata else None
-        )
+        metadata: Optional[CubeMetadata] = None
+        stac_url: Optional[str] = None
+        if connection and fetch_metadata:
+            collection_metadata = connection.collection_metadata(collection_id)
+            # TODO: eliminate `._dimensions` hack and directly parse metadata like load_stac?
+            metadata = CubeMetadata(dimensions=collection_metadata._dimensions)
+            # TODO: "derived_from" link relation is not standardized yet: https://github.com/Open-EO/openeo-api/issues/604
+            stac_url = next(
+                (
+                    link.href
+                    for link in collection_metadata.get_links(rel="derived_from")
+                    if link.href.startswith(("http://", "https://"))
+                ),
+                None,
+            )
+        if metadata and spatial_extent:
+            metadata = metadata.filter_bbox(extent=spatial_extent)
+        if metadata and temporal_extent:
+            metadata = metadata.filter_temporal(extent=temporal_extent)
         if bands is not None:
             bands = cls._get_bands(bands, process_id="load_collection")
             if isinstance(bands, Parameter):
@@ -258,6 +319,15 @@ class DataCube(_ProcessGraphAbstraction):
         )
         if properties is not None:
             arguments["properties"] = properties
+
+        if metadata and stac_url:
+            metadata = with_estimated_dimension_sizes(
+                metadata=metadata,
+                estimator=StacSizeEstimator(collection_url=stac_url),
+                spatial_extent=spatial_extent,
+                temporal_extent=temporal_extent,
+                properties=properties,
+            )
 
         pg = PGNode(
             process_id='load_collection',
@@ -434,7 +504,7 @@ class DataCube(_ProcessGraphAbstraction):
         """
         arguments: dict = {"url": url}
         if spatial_extent:
-            arguments["spatial_extent"] = _get_geometry_argument(
+            spatial_extent = _get_geometry_argument(
                 argument=spatial_extent,
                 valid_geojson_types=["Polygon", "MultiPolygon", "Feature", "FeatureCollection"],
                 connection=connection,
@@ -444,9 +514,12 @@ class DataCube(_ProcessGraphAbstraction):
                 argument_name="spatial_extent",
                 process_id="load_stac",
             )
+            arguments["spatial_extent"] = spatial_extent
 
         if temporal_extent:
-            arguments["temporal_extent"] = DataCube._get_temporal_extent(extent=temporal_extent)
+            temporal_extent = cls._get_temporal_extent(extent=temporal_extent)
+            arguments["temporal_extent"] = temporal_extent
+
         bands = cls._get_bands(bands, process_id="load_stac")
         if bands is not None:
             arguments["bands"] = bands
@@ -482,8 +555,24 @@ class DataCube(_ProcessGraphAbstraction):
                     )
 
         except Exception as e:
-            log.warning(f"Failed to extract cube metadata from STAC URL {url}", exc_info=True)
+            log.warning(
+                f"Failed to extract cube metadata from STAC URL {url!r}. Falling back on no-metadata mode. Exception: {e!r}"
+            )
             metadata = None
+
+        if metadata and spatial_extent:
+            metadata = metadata.filter_bbox(extent=spatial_extent)
+        if metadata and temporal_extent:
+            metadata = metadata.filter_temporal(extent=temporal_extent)
+        if metadata and url.startswith(("http://", "https://")):
+            metadata = with_estimated_dimension_sizes(
+                metadata=metadata,
+                estimator=StacSizeEstimator(collection_url=url),
+                spatial_extent=spatial_extent,
+                temporal_extent=temporal_extent,
+                properties=properties,
+            )
+
         return cls(graph=graph, connection=connection, metadata=metadata)
 
     @classmethod
@@ -501,6 +590,10 @@ class DataCube(_ProcessGraphAbstraction):
             assert start_date is None and end_date is None and extent is None
             return args[0]
         elif len(args) == 0 and isinstance(extent, (Parameter, _FromNodeMixin)):
+            assert start_date is None and end_date is None
+            # TODO: warn about unexpected parameter schema
+            return extent
+        elif len(args) == 0 and isinstance(extent, PGNode):
             assert start_date is None and end_date is None
             # TODO: warn about unexpected parameter schema
             return extent
@@ -570,12 +663,11 @@ class DataCube(_ProcessGraphAbstraction):
                 f" If you want a half-unbounded interval, use something like filter_temporal({args[0]!r}, None) or use explicit keyword arguments."
                 f" If you want the full interval covering all of {args[0]!r}, use something like filter_temporal(extent={args[0]!r})."
             )
+        extent = self._get_temporal_extent(*args, start_date=start_date, end_date=end_date, extent=extent)
         return self.process(
-            process_id='filter_temporal',
-            arguments={
-                'data': THIS,
-                'extent': self._get_temporal_extent(*args, start_date=start_date, end_date=end_date, extent=extent)
-            }
+            process_id="filter_temporal",
+            arguments={"data": THIS, "extent": extent},
+            metadata=self.metadata.filter_temporal(extent=extent) if self.metadata else None,
         )
 
     @openeo_process
@@ -685,12 +777,14 @@ class DataCube(_ProcessGraphAbstraction):
             extent = {'west': west, 'east': east, 'north': north, 'south': south}
             extent.update(dict_no_none(crs=crs, base=base, height=height))
 
+        metadata = self.metadata.filter_bbox(extent=extent) if self.metadata else None
         return self.process(
-            process_id='filter_bbox',
+            process_id="filter_bbox",
             arguments={
-                'data': THIS,
-                'extent': extent
-            }
+                "data": THIS,
+                "extent": extent,
+            },
+            metadata=metadata,
         )
 
     @openeo_process
@@ -746,12 +840,14 @@ class DataCube(_ProcessGraphAbstraction):
             "FeatureCollection",
         ]
         geometries = _get_geometry_argument(geometries, valid_geojson_types=valid_geojson_types, connection=self.connection, crs=None)
+        metadata = self.metadata.filter_bbox(extent=geometries) if self.metadata else None
         return self.process(
-            process_id='filter_spatial',
+            process_id="filter_spatial",
             arguments={
-                'data': THIS,
-                'geometries': geometries
-            }
+                "data": THIS,
+                "geometries": geometries,
+            },
+            metadata=metadata,
         )
 
     @openeo_process
@@ -879,9 +975,20 @@ class DataCube(_ProcessGraphAbstraction):
 
         .. versionadded:: 0.10.0
         """
+        # The resampled cube gets the temporal labels of the target cube
+        target_dimension = None
+        if isinstance(target, DataCube) and target.metadata:
+            # TODO: better unification of getting a (temporal) dimension by type and or name
+            if dimension:
+                target_dimension = target.metadata._get_dimension(name=dimension)
+            elif target.metadata.has_temporal_dimension():
+                target_dimension = target.metadata.temporal_dimension
         return self.process(
             "resample_cube_temporal",
-            dict_no_none({"data": self, "target": target, "dimension": dimension, "valid_within": valid_within})
+            dict_no_none({"data": self, "target": target, "dimension": dimension, "valid_within": valid_within}),
+            metadata=self._metadata_with_temporal_size(
+                size=getattr(target_dimension, "size", None), dimension=dimension
+            ),
         )
 
     def _operator_binary(self, operator: str, other: Union[DataCube, int, float, Parameter], reverse=False) -> DataCube:
@@ -1449,7 +1556,8 @@ class DataCube(_ProcessGraphAbstraction):
             "dimension": self._assert_valid_dimension_name(dimension),
         }
 
-        metadata = self.metadata
+        # The callback can change the number of labels along the dimension
+        metadata = self.metadata._with_dimension_size(name=dimension, size=None) if self.metadata else None
         if target_dimension is not None:
             arguments["target_dimension"] = target_dimension
             metadata = self.metadata.reduce_dimension(dimension_name=dimension) if self.metadata else None
@@ -1700,7 +1808,7 @@ class DataCube(_ProcessGraphAbstraction):
         return self.reduce_bands(reducer=UDF(code=code, runtime=runtime, version=version))
 
     @openeo_process
-    def add_dimension(self, name: str, label: str, type: Optional[str] = None):
+    def add_dimension(self, name: str, label: str, type: Optional[str] = _UNSET):
         """
         Adds a new named dimension to the data cube.
         Afterwards, the dimension can be referenced with the specified name. If a dimension with the specified name exists,
@@ -1710,9 +1818,16 @@ class DataCube(_ProcessGraphAbstraction):
 
         :param name: The name of the dimension to add
         :param label: The dimension label.
-        :param type: Dimension type, allowed values: 'spatial', 'temporal', 'bands', 'other', default value is 'other'
+        :param type: Dimension type, allowed values: 'spatial', 'temporal', 'bands', 'geometry', 'other'.
+            If not specified, it is inferred from the dimension name for common names
+            ('x', 'y', 'z' -> 'spatial', 't', 'time', 'temporal' -> 'temporal', 'bands' -> 'bands',
+            'geometry' -> 'geometry') and defaults to 'other' otherwise.
         :return: The data cube with a newly added dimension. The new dimension has exactly one dimension label. All other dimensions remain unchanged.
         """
+        if type is _UNSET:
+            type = _DIMENSION_NAME_TYPES.get(name)
+            if type is not None:
+                log.info(f"add_dimension(name={name!r}): inferred type={type!r} from dimension name")
         return self.process(
             process_id="add_dimension",
             arguments=dict_no_none({"data": self, "name": name, "label": label, "type": type}),
@@ -1792,7 +1907,7 @@ class DataCube(_ProcessGraphAbstraction):
                 size=size,
                 overlap=overlap,
                 context=context,
-            )
+            ),
         )
 
     @openeo_process
@@ -1929,6 +2044,10 @@ class DataCube(_ProcessGraphAbstraction):
                 reducer=build_child_callback(reducer, parent_parameters=["data"]),
                 context=context,
             ),
+            # One label per interval
+            metadata=self._metadata_with_temporal_size(
+                size=len(intervals) if isinstance(intervals, (list, tuple)) else None, dimension=dimension
+            ),
         )
 
     @openeo_process
@@ -1976,6 +2095,7 @@ class DataCube(_ProcessGraphAbstraction):
                 reducer=build_child_callback(reducer, parent_parameters=["data"]),
                 context=context,
             ),
+            metadata=self._metadata_with_temporal_size(size=None, dimension=dimension),
         )
 
     @openeo_process
@@ -2198,7 +2318,10 @@ class DataCube(_ProcessGraphAbstraction):
             and other.metadata.has_band_dimension()
         ):
             # Minimal client side metadata merging
+            # The cubes may differ in (spatial/temporal) extent: drop the dimension sizes
             merged_metadata = self.metadata
+            for name in self.metadata.dimension_names():
+                merged_metadata = merged_metadata._with_dimension_size(name=name, size=None)
             for b in other.metadata.band_dimension.bands:
                 if b not in merged_metadata.bands:
                     merged_metadata = merged_metadata.append_band(b)
