@@ -26,7 +26,7 @@ from openeo.metadata._extents import NumericalInterval, _EmptyExtent, _NonConcre
 from openeo.rest.models.general import Link
 from openeo.util import BBoxDict, Rfc3339, deep_get, normalize_crs_or_passthrough
 from openeo.utils.datetime import DateTimeInterval
-from openeo.utils.normalize import normalize_resample_resolution, unique
+from openeo.utils.normalize import normalize_resample_resolution
 
 _log = logging.getLogger(__name__)
 
@@ -331,10 +331,12 @@ class Band(NamedTuple):
 
 
 class BandDimension(Dimension):
-    # TODO #575 support unordered bands and avoid assumption that band order is known.
-    def __init__(self, name: str, bands: List[Band]):
+    """Band descriptions; their list positions are cube indices only when order_known is true."""
+
+    def __init__(self, name: str, bands: List[Band], *, order_known: bool = True):
         super().__init__(type="bands", name=name)
         self.bands = bands
+        self.order_known = order_known
 
     @property
     def band_names(self) -> List[str | None]:
@@ -369,6 +371,8 @@ class BandDimension(Dimension):
         if isinstance(band, int) and 0 <= band < len(band_names):
             return band
         elif isinstance(band, str):
+            if not self.order_known:
+                raise ValueError(f"Cannot infer the index of {band!r}: band order is unknown.")
             common_names = self.common_names
             # First try common names if possible
             if band in common_names:
@@ -389,10 +393,17 @@ class BandDimension(Dimension):
                 if allow_common:
                     return band
                 else:
-                    return self.band_names[self.common_names.index(band)]
+                    if not self.order_known and self.common_names.count(band) > 1:
+                        raise ValueError(f"Common name {band!r} matches multiple bands; use a unique band name.")
+                    name = self.band_names[self.common_names.index(band)]
+                    if name is None and not self.order_known:
+                        raise ValueError(f"No unique band label is available for common name {band!r}.")
+                    return name
             elif alias_match := self._alias_match(name=band):
                 return alias_match[1].name
         elif isinstance(band, int) and 0 <= band < len(self.bands):
+            if not self.order_known:
+                raise ValueError(f"Cannot infer the name at index {band}: band order is unknown.")
             return self.band_names[band]
         raise ValueError("Invalid band name/index {b!r}. Valid names: {n!r}".format(b=band, n=self.band_names))
 
@@ -401,12 +412,21 @@ class BandDimension(Dimension):
         Construct new BandDimension with subset of bands,
         based on given band indices or (common) names
         """
-        return BandDimension(
-            name=self.name,
-            bands=[self.bands[self.band_index(b)] for b in bands],
-        )
+        if self.order_known:
+            return BandDimension(name=self.name, bands=[self.bands[self.band_index(b)] for b in bands])
 
-    def append_band(self, band: Union[Band, str]) -> BandDimension:
+        # An explicit selection establishes a new order. Multiple matches for a
+        # common name, however, keep their (unknown) relative order on the backend.
+        selected = []
+        order_known = True
+        for band in bands:
+            name = self.band_name(band)
+            matches = [b for b in self.bands if b.name == name] or [b for b in self.bands if b.common_name == name]
+            selected.extend(matches)
+            order_known &= len(matches) == 1
+        return BandDimension(name=self.name, bands=selected, order_known=order_known)
+
+    def append_band(self, band: Union[Band, str], *, order_known: bool = True) -> BandDimension:
         """Create new BandDimension with appended band."""
         if isinstance(band, str):
             band = Band(name=band)
@@ -416,6 +436,7 @@ class BandDimension(Dimension):
         return BandDimension(
             name=self.name,
             bands=self.bands + [band],
+            order_known=self.order_known and order_known,
         )
 
     def rename_labels(self, target, source) -> Dimension:
@@ -427,7 +448,10 @@ class BandDimension(Dimension):
                 )
             new_bands = self.bands.copy()
             for old_name, new_name in zip(source, target):
-                band_index = self.band_index(old_name)
+                if self.order_known:
+                    band_index = self.band_index(old_name)
+                else:
+                    band_index = self.band_names.index(self.band_name(old_name, allow_common=False))
                 the_band = new_bands[band_index]
                 new_bands[band_index] = Band(
                     name=new_name,
@@ -438,17 +462,20 @@ class BandDimension(Dimension):
                 )
         else:
             new_bands = [Band(name=n) for n in target]
-        return BandDimension(name=self.name, bands=new_bands)
+        return BandDimension(name=self.name, bands=new_bands, order_known=self.order_known or not source)
 
     def rename(self, name) -> Dimension:
-        return BandDimension(name=name, bands=self.bands)
+        return BandDimension(name=name, bands=self.bands, order_known=self.order_known)
 
     def contains_band(self, band: Union[int, str]) -> bool:
         """
         Check if the given band name or index is present in the dimension.
         """
         try:
-            self.band_index(band)
+            if isinstance(band, str):
+                self.band_name(band)
+            else:
+                self.band_index(band)
             return True
         except ValueError:
             return False
@@ -662,13 +689,16 @@ class CubeMetadata:
             dimensions=[d.filter_bands(band_names) if isinstance(d, BandDimension) else d for d in self._dimensions]
         )
 
-    def append_band(self, band: Union[Band, str]) -> CubeMetadata:
+    def append_band(self, band: Union[Band, str], *, order_known: bool = True) -> CubeMetadata:
         """
         Create new `CubeMetadata` with given band added to band dimension.
         """
         assert self.band_dimension
         return self._clone_and_update(
-            dimensions=[d.append_band(band) if isinstance(d, BandDimension) else d for d in self._dimensions]
+            dimensions=[
+                d.append_band(band, order_known=order_known) if isinstance(d, BandDimension) else d
+                for d in self._dimensions
+            ]
         )
 
     def rename_labels(self, dimension: str, target: list, source: list = None) -> CubeMetadata:
@@ -1011,8 +1041,17 @@ class _BandList(list):
         Do not use/expose it directly in user (facing) code
     """
 
-    def __init__(self, bands: Iterable[Band]):
+    def __init__(self, bands: Iterable[Band], *, order_known: bool = True):
         super().__init__(bands)
+        self.order_known = order_known
+
+    def as_dimension(self, name: str, values=None) -> BandDimension:
+        # Explicit dimension labels can supply the order missing from an asset mapping.
+        if not self.order_known and isinstance(values, list) and all(isinstance(v, str) for v in values):
+            by_name = {b.name: b for b in self}
+            if len(values) == len(by_name) and set(values) == by_name.keys():
+                return BandDimension(name=name, bands=[by_name[v] for v in values])
+        return BandDimension(name=name, bands=list(self), order_known=self.order_known)
 
     def band_names(self) -> List[str]:
         return [band.name for band in self]
@@ -1020,8 +1059,20 @@ class _BandList(list):
     @classmethod
     def merge(cls, band_lists: Iterable[_BandList]) -> _BandList:
         """Merge multiple lists of bands into a single list (unique by name)."""
-        all_bands = (band for bands in band_lists for band in bands)
-        return cls(unique(all_bands, key=lambda b: b.name))
+        by_name = {}
+        first_names = None
+        order_known = True
+        for bands in band_lists:
+            if not bands:
+                continue
+            names = bands.band_names()
+            if first_names is None:
+                first_names = names
+            # The traversal order of STAC assets/items says nothing about the cube's order.
+            order_known &= bands.order_known and first_names == names
+            for band in bands:
+                by_name.setdefault(band.name, band)
+        return cls(by_name.values(), order_known=order_known)
 
 
 _ON_EMPTY_WARN = "warn"
@@ -1071,7 +1122,7 @@ class _StacMetadataParser:
         dimensions: List[Dimension] = [
             SpatialDimension(name="x", axis="x", extent=[None, None]),
             SpatialDimension(name="y", axis="y", extent=[None, None]),
-            BandDimension(name="bands", bands=list(bands)),
+            bands.as_dimension(name="bands"),
         ]
         temporal_dimension = self.get_temporal_dimension(stac_object)
         if temporal_dimension:
@@ -1170,7 +1221,7 @@ class _StacMetadataParser:
             elif dim_type == pystac.extensions.datacube.DimensionType.TEMPORAL:
                 dimensions.append(TemporalDimension(name=name, extent=extent))
             elif dim_type in ("bands", "spectral"):
-                dimensions.append(BandDimension(name=name, bands=list(bands)))
+                dimensions.append(bands.as_dimension(name=name, values=dim.properties.get("values")))
             elif dim_type == pystac.extensions.datacube.DimensionType.GEOMETRIES:
                 dimensions.append(GeometryDimension(name=name))
             else:
@@ -1205,7 +1256,7 @@ class _StacMetadataParser:
             elif dim_type == "temporal":
                 dimensions.append(TemporalDimension(name=name, extent=dim.get("extent", [None, None])))
             elif dim_type in ("bands", "spectral"):
-                dimensions.append(BandDimension(name=name, bands=list(bands)))
+                dimensions.append(bands.as_dimension(name=name, values=dim.get("values")))
             elif dim_type == "geometries":
                 dimensions.append(GeometryDimension(name=name))
             else:

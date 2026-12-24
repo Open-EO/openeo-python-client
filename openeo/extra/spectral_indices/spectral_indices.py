@@ -184,12 +184,16 @@ def _callback(
     append: bool,
     band_names: List[str],
     band_to_var: Dict[str, str],
+    band_order_known: bool,
 ) -> ProcessBuilder:
     index_values = []
     x_res = x
 
-    # TODO: use `label` parameter of `array_element` to avoid index based band references
-    variables = {band_to_var[bn]: x.array_element(i) for i, bn in enumerate(band_names) if bn in band_to_var}
+    variables = {
+        band_to_var[bn]: x.array_element(i) if band_order_known else x.array_element(label=bn)
+        for i, bn in enumerate(band_names)
+        if bn in band_to_var
+    }
     eval_globals = {
         **load_constants(),
         **variables,
@@ -300,12 +304,23 @@ def compute_and_rescale_indices(
             append=append,
             band_names=datacube.metadata.band_names,
             band_to_var=band_to_var,
+            band_order_known=datacube.metadata.band_dimension.order_known,
         ),
     )
-    if append:
-        return res.rename_labels("bands", target=datacube.metadata.band_names + list(index_dict["indices"].keys()))
-    else:
-        return res.rename_labels("bands", target=list(index_dict["indices"].keys()))
+    index_names = list(index_dict["indices"])
+    if not append:
+        return res.rename_labels("bands", target=index_names)
+    if datacube.metadata.band_dimension.order_known:
+        return res.rename_labels("bands", target=datacube.metadata.band_names + index_names)
+
+    # Keep the backend's original labels in their actual order. In particular, don't
+    # relabel measured bands with the iteration order of STAC's asset object.
+    original = datacube.dimension_labels("bands")
+    target = original.process("array_concat", array1=original, array2=index_names)
+    metadata = datacube.metadata
+    for index_name in index_names:
+        metadata = metadata.append_band(index_name)
+    return res.process("rename_labels", data=res, dimension="bands", target=target, metadata=metadata)
 
 
 def append_and_rescale_indices(
