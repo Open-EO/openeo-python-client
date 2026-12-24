@@ -3014,7 +3014,7 @@ class TestLoadCollection:
     @pytest.mark.parametrize(
         "parameter",
         [
-            Parameter("zpatial_extent"),
+            Parameter("zpatial_extent", description="Spatial extent."),
             Parameter.spatial_extent("zpatial_extent"),
             Parameter.geojson("zpatial_extent"),
         ],
@@ -3627,7 +3627,7 @@ class TestLoadStac:
             _ = con120.load_stac("https://provider.test/dataset", bands=[])
 
     def test_bands_parameterized(self, con120):
-        bands = Parameter(name="my_bands", schema={"type": "array", "items": {"type": "string"}})
+        bands = Parameter(name="my_bands", description="Bands.", schema={"type": "array", "items": {"type": "string"}})
         cube = con120.load_stac(
             "https://provider.test/dataset",
             bands=bands,
@@ -3762,7 +3762,7 @@ class TestLoadStac:
     @pytest.mark.parametrize(
         "parameter",
         [
-            Parameter("zpatial_extent"),
+            Parameter("zpatial_extent", description="Spatial extent."),
             Parameter.spatial_extent("zpatial_extent"),
             Parameter.geojson("zpatial_extent"),
         ],

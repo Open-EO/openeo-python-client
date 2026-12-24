@@ -23,6 +23,7 @@ import openeo.processes
 from openeo import collection_property
 from openeo.api.process import Parameter
 from openeo.internal.graph_building import PGNode
+from openeo.internal.warnings import UserDeprecationWarning
 from openeo.metadata import (
     _PARAMETERIZED_VALUE,
     NumericalInterval,
@@ -987,7 +988,8 @@ def test_max_time(s2cube, api_version):
 
 
 def test_reduce_temporal_udf(s2cube, api_version):
-    im = s2cube.reduce_temporal_udf("my custom code")
+    with pytest.warns(UserDeprecationWarning, match="deprecated method reduce_temporal_udf"):
+        im = s2cube.reduce_temporal_udf("my custom code")
     graph = _get_leaf_node(im)
     assert graph["process_id"] == "reduce_dimension"
     assert "data" in graph["arguments"]
@@ -1294,7 +1296,8 @@ def test_resample_cube_spatial_no_target_metadata(s2cube, s2cube_without_metadat
 
 
 def test_merge(s2cube, api_version, test_data):
-    merged = s2cube.ndvi().merge(s2cube)
+    with pytest.warns(UserDeprecationWarning, match="deprecated method merge"):
+        merged = s2cube.ndvi().merge(s2cube)
     expected_graph = test_data.load_json("{v}/merge_ndvi_self.json".format(v=api_version))
     assert merged.flat_graph() == expected_graph
 

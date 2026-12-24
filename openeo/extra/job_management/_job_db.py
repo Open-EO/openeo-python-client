@@ -12,6 +12,10 @@ from openeo.extra.job_management._interface import JobDatabaseInterface
 
 _log = logging.getLogger(__name__)
 
+# Shapely 2 deprecates `WKTReadingError` (it raises `ShapelyError` instead),
+# but `ShapelyError` is not available in old shapely versions.
+_WKT_READING_ERROR = getattr(shapely.errors, "ShapelyError", None) or shapely.errors.WKTReadingError
+
 
 class FullDataFrameJobDatabase(JobDatabaseInterface):
     def __init__(self):
@@ -138,7 +142,7 @@ class CsvJobDatabase(FullDataFrameJobDatabase):
         try:
             shapely.wkt.loads(wkt)
             return True
-        except shapely.errors.WKTReadingError:
+        except _WKT_READING_ERROR:
             return False
 
     def read(self) -> pd.DataFrame:

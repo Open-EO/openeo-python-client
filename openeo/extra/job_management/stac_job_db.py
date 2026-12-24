@@ -93,8 +93,10 @@ class STACAPIJobDatabase(JobDatabaseInterface):
             df = df.copy()
             _log.warning("Job Database is initialized from GeoDataFrame. Converting geometries to GeoJSON.")
             self.geometry_column = df.geometry.name
-            df[self.geometry_column] = df[self.geometry_column].apply(lambda x: mapping(x))
+            # Convert to a plain DataFrame first: putting GeoJSON dicts in the active
+            # geometry column of a GeoDataFrame makes geopandas warn.
             df = pd.DataFrame(df)
+            df[self.geometry_column] = df[self.geometry_column].apply(lambda x: mapping(x))
             self.has_geometry = True
 
         if self.exists():

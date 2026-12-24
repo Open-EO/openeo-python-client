@@ -5,6 +5,7 @@ Unit tests specifically for 1.0.0-style DataCube
 """
 
 import collections
+import contextlib
 import io
 import json
 import logging
@@ -248,7 +249,7 @@ def test_filter_bbox_kwargs(con100: Connection, kwargs, expected):
 @pytest.mark.parametrize(
     "bbox_param",
     [
-        Parameter(name="my_bbox", schema={"type": "object"}),
+        Parameter(name="my_bbox", description="Bounding box.", schema={"type": "object"}),
         Parameter.spatial_extent(name="my_bbox"),
         Parameter.bounding_box(name="my_bbox"),
     ],
@@ -279,7 +280,7 @@ def test_filter_bbox_parameter_invalid_schema(con100: Connection):
         },
         "result": True,
     }
-    bbox_param = Parameter(name="my_bbox", schema={"type": "string"})
+    bbox_param = Parameter(name="my_bbox", description="Bounding box.", schema={"type": "string"})
 
     with pytest.warns(
         UserWarning,
@@ -329,7 +330,8 @@ def test_filter_bbox_parameter_invalid_schema(con100: Connection):
     ],
 )
 def test_filter_bbox_positional_args(con100: Connection, args, expected):
-    cube = con100.load_collection("S2").filter_bbox(*args)
+    with _expect_legacy_bbox_order(args):
+        cube = con100.load_collection("S2").filter_bbox(*args)
     node = _get_leaf_node(cube)
     assert node["process_id"] == "filter_bbox"
     assert node["arguments"]["extent"] == expected
@@ -371,7 +373,8 @@ def test_filter_bbox_legacy_positional_args(con100: Connection):
     ],
 )
 def test_filter_bbox_args_and_kwargs(con100: Connection, args, kwargs, expected):
-    cube = con100.load_collection("S2").filter_bbox(*args, **kwargs)
+    with _expect_legacy_bbox_order(args):
+        cube = con100.load_collection("S2").filter_bbox(*args, **kwargs)
     node = _get_leaf_node(cube)
     assert node["process_id"] == "filter_bbox"
     assert node["arguments"]["extent"] == expected
@@ -540,7 +543,8 @@ def test_aggregate_spatial_basic(con100: Connection):
 )
 def test_aggregate_spatial_types(con100: Connection, polygon, expected_geometries):
     img = con100.load_collection("S2")
-    masked = img.aggregate_spatial(geometries=polygon, reducer="mean")
+    with _expect_geometry_collection_deprecation(polygon):
+        masked = img.aggregate_spatial(geometries=polygon, reducer="mean")
     assert sorted(masked.flat_graph().keys()) == ["aggregatespatial1", "loadcollection1"]
     assert masked.flat_graph()["aggregatespatial1"] == {
         "process_id": "aggregate_spatial",
@@ -874,7 +878,8 @@ def test_mask_polygon_basic(con100: Connection):
 @pytest.mark.parametrize(["polygon", "expected_mask"], basic_geometry_types)
 def test_mask_polygon_types(con100: Connection, polygon, expected_mask):
     cube = con100.load_collection("S2")
-    masked = cube.mask_polygon(mask=polygon)
+    with _expect_geometry_collection_deprecation(polygon):
+        masked = cube.mask_polygon(mask=polygon)
     assert get_download_graph(masked, drop_save_result=True, drop_load_collection=True) == {
         "maskpolygon1": {
             "process_id": "mask_polygon",
@@ -920,7 +925,7 @@ def test_mask_polygon_with_crs(con100: Connection, recwarn, crs: str):
 
 def test_mask_polygon_parameter(con100: Connection):
     img = con100.load_collection("S2")
-    polygon = Parameter(name="shape", schema="object")
+    polygon = Parameter(name="shape", description="Geometry.", schema="object")
     masked = img.mask_polygon(mask=polygon)
     assert sorted(masked.flat_graph().keys()) == ["loadcollection1", "maskpolygon1"]
     assert masked.flat_graph()["maskpolygon1"] == {
@@ -1035,7 +1040,7 @@ def test_mask_raster(con100: Connection):
 def test_merge_cubes(con100: Connection):
     a = con100.load_collection("S2")
     b = con100.load_collection("MASK")
-    c = a.merge(b)
+    c = a.merge_cubes(b)
     assert c.flat_graph()["mergecubes1"] == {
         "process_id": "merge_cubes",
         "arguments": {
@@ -1049,7 +1054,7 @@ def test_merge_cubes(con100: Connection):
 def test_merge_cubes_context(con100: Connection):
     a = con100.load_collection("S2")
     b = con100.load_collection("MASK")
-    c = a.merge(b, context={"foo": 867})
+    c = a.merge_cubes(b, context={"foo": 867})
     assert c.flat_graph()["mergecubes1"] == {
         "process_id": "merge_cubes",
         "arguments": {
@@ -1736,7 +1741,8 @@ def test_chunk_polygon_types(con100: Connection, polygon, expected_chunks):
     cube = con100.load_collection("S2")
     process = UDF(code="myfancycode", runtime="Python")
     with pytest.warns(UserDeprecationWarning, match="Use `apply_polygon`"):
-        result = cube.chunk_polygon(chunks=polygon, process=process)
+        with _expect_geometry_collection_deprecation(polygon):
+            result = cube.chunk_polygon(chunks=polygon, process=process)
     assert get_download_graph(result, drop_save_result=True, drop_load_collection=True) == {
         "chunkpolygon1": {
             "process_id": "chunk_polygon",
@@ -1763,7 +1769,7 @@ def test_chunk_polygon_types(con100: Connection, polygon, expected_chunks):
 
 def test_chunk_polygon_parameter(con100: Connection):
     cube = con100.load_collection("S2")
-    polygon = Parameter(name="shape", schema="object")
+    polygon = Parameter(name="shape", description="Geometry.", schema="object")
     process = lambda data: data.run_udf(udf="myfancycode", runtime="Python")
     with pytest.warns(UserDeprecationWarning, match="Use `apply_polygon`"):
         result = cube.chunk_polygon(chunks=polygon, process=process)
@@ -1857,7 +1863,8 @@ def test_apply_polygon_basic_legacy(con100: Connection):
     cube = con100.load_collection("S2")
     geometries = shapely.geometry.box(0, 0, 1, 1)
     process = UDF(code="myfancycode", runtime="Python")
-    result = cube.apply_polygon(polygons=geometries, process=process)
+    with pytest.warns(UserDeprecationWarning, match="use argument `geometries` instead of deprecated 'polygons'"):
+        result = cube.apply_polygon(polygons=geometries, process=process)
     assert get_download_graph(result)["applypolygon1"] == {
         "process_id": "apply_polygon",
         "arguments": {
@@ -1935,6 +1942,27 @@ def test_apply_polygon_basic_positional(con100: Connection):
     }
 
 
+def _expect_geometry_collection_deprecation(geometry):
+    """Expect the deprecation warning when a GeometryCollection is used as geometry."""
+    if isinstance(geometry, shapely.geometry.GeometryCollection):
+        return pytest.warns(DeprecationWarning, match="GeoJSON type 'GeometryCollection' is deprecated")
+    return contextlib.nullcontext()
+
+
+def _expect_legacy_bbox_order(args: tuple):
+    """Expect the warning about the legacy `filter_bbox(west, east, north, south)` argument order."""
+    if 4 <= len(args) <= 5:
+        return pytest.warns(UserWarning, match="Deprecated argument order usage")
+    return contextlib.nullcontext()
+
+
+def _expect_polygons_deprecation(geometries_argument: str):
+    """Expect the deprecation warning when the legacy `polygons` argument is used."""
+    if geometries_argument == "polygons":
+        return pytest.warns(UserDeprecationWarning, match="use argument `geometries` instead of deprecated 'polygons'")
+    return contextlib.nullcontext()
+
+
 @pytest.mark.parametrize(
     ["geometries_argument", "geometries_parameter"],
     [
@@ -1950,7 +1978,8 @@ def test_apply_polygon_types(
         pytest.skip("apply_polygon does not support GeometryCollection")
     cube = con100.load_collection("S2")
     process = UDF(code="myfancycode", runtime="Python")
-    result = cube.apply_polygon(**{geometries_argument: geometries}, process=process)
+    with _expect_polygons_deprecation(geometries_argument):
+        result = cube.apply_polygon(**{geometries_argument: geometries}, process=process)
     assert get_download_graph(result)["applypolygon1"] == {
         "process_id": "apply_polygon",
         "arguments": {
@@ -1978,9 +2007,10 @@ def test_apply_polygon_types(
 )
 def test_apply_polygon_parameter(con100: Connection, geometries_argument, geometries_parameter):
     cube = con100.load_collection("S2")
-    geometries = Parameter(name="shapes", schema="object")
+    geometries = Parameter(name="shapes", description="Geometries.", schema="object")
     process = UDF(code="myfancycode", runtime="Python")
-    result = cube.apply_polygon(**{geometries_argument: geometries}, process=process)
+    with _expect_polygons_deprecation(geometries_argument):
+        result = cube.apply_polygon(**{geometries_argument: geometries}, process=process)
     assert get_download_graph(result)["applypolygon1"] == {
         "process_id": "apply_polygon",
         "arguments": {
@@ -2010,7 +2040,8 @@ def test_apply_polygon_local_path(con100: Connection, geometries_argument, geome
     path = test_data.get_path("geojson/polygon02.json")
     cube = con100.load_collection("S2")
     process = UDF(code="myfancycode", runtime="Python")
-    result = cube.apply_polygon(**{geometries_argument: path}, process=process)
+    with _expect_polygons_deprecation(geometries_argument):
+        result = cube.apply_polygon(**{geometries_argument: path}, process=process)
     assert get_download_graph(result, drop_save_result=True, drop_load_collection=True) == {
         "applypolygon1": {
             "process_id": "apply_polygon",
@@ -2054,7 +2085,8 @@ def test_apply_polygon_context(con100: Connection, geometries_argument, geometri
     cube = con100.load_collection("S2")
     geometries = shapely.geometry.Polygon([(0, 0), (1, 0), (0, 1), (0, 0)])
     process = UDF(code="myfancycode", runtime="Python")
-    result = cube.apply_polygon(**{geometries_argument: geometries}, process=process, context={"foo": 4})
+    with _expect_polygons_deprecation(geometries_argument):
+        result = cube.apply_polygon(**{geometries_argument: geometries}, process=process, context={"foo": 4})
     assert get_download_graph(result)["applypolygon1"] == {
         "process_id": "apply_polygon",
         "arguments": {
@@ -2508,20 +2540,23 @@ def test_load_collection_temporal_extent_process_builder_function(con100):
 
     im = con100.load_collection(
         "S2",
-        temporal_extent=[date_shift(Parameter("start_date"), -2, unit="days").pgnode, "2019-01-01"],
+        temporal_extent=[
+            date_shift(Parameter("start_date", description="Start date."), -2, unit="days").pgnode,
+            "2019-01-01",
+        ],
     )
     assert im.flat_graph() == expected
 
     im = con100.load_collection(
         "S2",
-        temporal_extent=[date_shift(Parameter("start_date"), -2, unit="days"), "2019-01-01"],
+        temporal_extent=[date_shift(Parameter("start_date", description="Start date."), -2, unit="days"), "2019-01-01"],
     )
     assert im.flat_graph() == expected
 
 
 def test_load_collection_parameterized_collection_id(con100):
     """https://github.com/Open-EO/openeo-python-client/issues/471"""
-    collection = Parameter(name="my_collection", schema={"type": "str"})
+    collection = Parameter(name="my_collection", description="Collection id.", schema={"type": "str"})
     cube = con100.load_collection(collection)
     assert get_download_graph(cube, drop_save_result=True) == {
         "loadcollection1": {
@@ -2537,7 +2572,7 @@ def test_load_collection_parameterized_collection_id(con100):
 
 def test_load_collection_parameterized_bands(con100):
     """https://github.com/Open-EO/openeo-python-client/issues/471"""
-    bands = Parameter(name="my_bands", schema={"type": "array", "items": {"type": "string"}})
+    bands = Parameter(name="my_bands", description="Bands.", schema={"type": "array", "items": {"type": "string"}})
     cube = con100.load_collection("S2", bands=bands)
     assert get_download_graph(cube, drop_save_result=True) == {
         "loadcollection1": {
@@ -2596,8 +2631,8 @@ def test_load_collection_empty_bands_array(con100):
             "temporal_extent",
         ),
         (
-            Parameter(name="my_bbox", schema={"type": "object"}),
-            Parameter(name="dates", schema={"type": "array"}),
+            Parameter(name="my_bbox", description="Bounding box.", schema={"type": "object"}),
+            Parameter(name="dates", description="Dates.", schema={"type": "array"}),
             "my_bbox",
             "dates",
         ),
@@ -2978,7 +3013,8 @@ def test_save_user_defined_process(con100, requests_mock, test_data):
         .filter_temporal(start_date="2018-01-01", end_date="2019-01-01")
     )
 
-    collection.save_user_defined_process(user_defined_process_id="my_udp")
+    with pytest.warns(UserWarning, match="Defining user-defined process 'my_udp' without parameters"):
+        collection.save_user_defined_process(user_defined_process_id="my_udp")
 
     assert adapter.called
 
@@ -3003,7 +3039,8 @@ def test_save_user_defined_process_public(con100, requests_mock, test_data):
         .filter_temporal(start_date="2018-01-01", end_date="2019-01-01")
     )
 
-    collection.save_user_defined_process(user_defined_process_id="my_udp", public=True)
+    with pytest.warns(UserWarning, match="Defining user-defined process 'my_udp' without parameters"):
+        collection.save_user_defined_process(user_defined_process_id="my_udp", public=True)
 
     assert adapter.called
 
@@ -3363,7 +3400,7 @@ class TestDataCubeFromFlatGraph:
         flat_graph = {
             "sub1": {"process_id": "subtract", "arguments": {"x": {"from_parameter": "f"}, "y": 32}, "result": True},
         }
-        cube = con100.datacube_from_flat_graph(flat_graph, parameters={"f": Parameter("warmth")})
+        cube = con100.datacube_from_flat_graph(flat_graph, parameters={"f": Parameter("warmth", description="Warmth.")})
         assert cube.flat_graph() == {
             "subtract1": {
                 "process_id": "subtract",
@@ -3837,17 +3874,17 @@ def test_update_arguments_priority(con100):
         (lambda c: c == 4, "eq", {"x": {"from_parameter": "x"}, "y": 4}),
         (lambda c: 4 == c, "eq", {"x": {"from_parameter": "x"}, "y": 4}),
         (
-            lambda c: c + Parameter.number("offset"),
+            lambda c: c + Parameter.number("offset", description="Offset."),
             "add",
             {"x": {"from_parameter": "x"}, "y": {"from_parameter": "offset"}},
         ),
         (
-            lambda c: Parameter.number("offset") + c,
+            lambda c: Parameter.number("offset", description="Offset.") + c,
             "add",
             {"x": {"from_parameter": "offset"}, "y": {"from_parameter": "x"}},
         ),
         (
-            lambda c: c >= Parameter.number("threshold"),
+            lambda c: c >= Parameter.number("threshold", description="Threshold."),
             "gte",
             {"x": {"from_parameter": "x"}, "y": {"from_parameter": "threshold"}},
         ),
@@ -3985,7 +4022,8 @@ def test_apply_math_simple(con100, math, process, args):
             },
         ),
         (
-            lambda c: Parameter.number(name="scale") * (c >= Parameter.number(name="threshold")),
+            lambda c: Parameter.number(name="scale", description="Scale.")
+            * (c >= Parameter.number(name="threshold", description="Threshold.")),
             {
                 "gte1": {
                     "process_id": "gte",
@@ -4493,7 +4531,8 @@ class TestUDF:
 
         udf_code = "def foo(x):\n    return x\n"
         cube = con100.load_collection("S2")
-        res = cube.apply_dimension(code=udf_code, runtime="Python", dimension="t")
+        with pytest.warns(UserDeprecationWarning, match="Specifying UDF code through `code`"):
+            res = cube.apply_dimension(code=udf_code, runtime="Python", dimension="t")
 
         assert res.flat_graph()["applydimension1"] == {
             "process_id": "apply_dimension",

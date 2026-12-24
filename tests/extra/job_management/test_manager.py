@@ -124,7 +124,8 @@ class TestMultiBackendJobManager:
         )
         job_db_path = tmp_path / "jobs.csv"
 
-        run_stats = job_manager.run_jobs(df=df, start_job=self._create_year_job, output_file=job_db_path)
+        with pytest.warns(DeprecationWarning, match="`output_file` argument is deprecated"):
+            run_stats = job_manager.run_jobs(df=df, start_job=self._create_year_job, output_file=job_db_path)
         assert run_stats == dirty_equals.IsPartialDict(
             {
                 "sleep": dirty_equals.IsInt(gt=10),
@@ -541,7 +542,7 @@ class TestMultiBackendJobManager:
 
         job_db_path = tmp_path / "jobs.csv"
 
-        run_stats = manager.run_jobs(df=df, start_job=start_job, output_file=job_db_path)
+        run_stats = manager.run_jobs(df=df, start_job=start_job, job_db=job_db_path)
         assert run_stats == dirty_equals.IsPartialDict(
             {
                 "start_job call": 1,
@@ -614,7 +615,7 @@ class TestMultiBackendJobManager:
         job_db_path = tmp_path / "jobs.csv"
 
         with pytest.raises(requests.exceptions.RetryError) as exc:
-            manager.run_jobs(df=df, start_job=start_job, output_file=job_db_path)
+            manager.run_jobs(df=df, start_job=start_job, job_db=job_db_path)
 
         # TODO #645 how to still check stats when run_jobs raised exception?
         assert sleep_mock.call_count > 3

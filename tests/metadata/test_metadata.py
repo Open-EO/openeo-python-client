@@ -259,10 +259,10 @@ class TestSpatialDimensionsXY:
             (openeo.api.process.Parameter.spatial_extent(name="roi"),),
             (
                 {
-                    "west": openeo.api.process.Parameter.number(name="west"),
-                    "south": openeo.api.process.Parameter.number(name="south"),
-                    "east": openeo.api.process.Parameter.number(name="east"),
-                    "north": openeo.api.process.Parameter.number(name="north"),
+                    "west": openeo.api.process.Parameter.number(name="west", description="West."),
+                    "south": openeo.api.process.Parameter.number(name="south", description="South."),
+                    "east": openeo.api.process.Parameter.number(name="east", description="East."),
+                    "north": openeo.api.process.Parameter.number(name="north", description="North."),
                 },
             ),
         ],

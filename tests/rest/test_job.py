@@ -14,6 +14,7 @@ import requests
 
 import openeo
 import openeo.rest.job
+from openeo.internal.warnings import UserDeprecationWarning
 from openeo.rest import JobFailedException, OpenEoApiPlainError, OpenEoClientException
 from openeo.rest._testing import JobResultCollectionMocker
 from openeo.rest.job import (
@@ -965,7 +966,10 @@ def test_download_results(job_with_2_assets: BatchJob, tmp_path):
     job = job_with_2_assets
     target = tmp_path / "folder"
     target.mkdir()
-    downloads = job.download_results(target)
+    with pytest.warns(
+        UserDeprecationWarning, match="deprecated (method download_results|method get_result|class _Result)"
+    ):
+        downloads = job.download_results(target)
     assert downloads == {
         target / "1.tiff": {"href": API_URL + "/dl/jjr1.tiff", "type": "image/tiff; application=geotiff"},
         target / "2.tiff": {"href": API_URL + "/dl/jjr2.tiff", "type": "image/tiff; application=geotiff"},
@@ -977,7 +981,9 @@ def test_download_results(job_with_2_assets: BatchJob, tmp_path):
 
 def test_list_results(job_with_2_assets: BatchJob, tmp_path):
     job = job_with_2_assets
-    assert job.list_results() == {
+    with pytest.warns(UserDeprecationWarning, match="deprecated method list_results"):
+        results = job.list_results()
+    assert results == {
         "type": "Feature",
         "assets": {
             "1.tiff": {"href": "https://oeo.test/dl/jjr1.tiff", "type": "image/tiff; application=geotiff"},

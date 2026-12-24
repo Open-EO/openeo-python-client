@@ -543,8 +543,14 @@ class DummyStacApi:
                 "https://api.stacspec.org/v1.0.0/core",
                 "https://api.stacspec.org/v1.0.0/collections",
                 "https://api.stacspec.org/v1.0.0/item-search",
+                "https://api.stacspec.org/v1.0.0/item-search#filter",
+                "http://www.opengis.net/spec/cql2/1.0/conf/cql2-text",
+                "http://www.opengis.net/spec/cql2/1.0/conf/basic-cql2",
             ],
-            "links": [],
+            "links": [
+                {"rel": "search", "href": f"{self.root_url}/search", "type": "application/geo+json", "method": "GET"},
+                {"rel": "data", "href": f"{self.root_url}/collections", "type": "application/json"},
+            ],
         }
 
     def _get_collections(self, request, context):
