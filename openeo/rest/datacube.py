@@ -901,7 +901,11 @@ class DataCube(_ProcessGraphAbstraction):
         :return: a DataCube instance
         """
         if self._do_metadata_normalization():
-            band = self.metadata.band_dimension.band_index(band)
+            dim = self.metadata.band_dimension
+            if dim.order_known or isinstance(band, int):
+                band = dim.band_index(band)
+            else:
+                band = dim.band_name(band, allow_common=False)
         arguments = {"data": {"from_parameter": "data"}}
         if isinstance(band, int):
             arguments["index"] = band
@@ -2324,7 +2328,9 @@ class DataCube(_ProcessGraphAbstraction):
                 merged_metadata = merged_metadata._with_dimension_size(name=name, size=None)
             for b in other.metadata.band_dimension.bands:
                 if b not in merged_metadata.bands:
-                    merged_metadata = merged_metadata.append_band(b)
+                    merged_metadata = merged_metadata.append_band(
+                        b, order_known=other.metadata.band_dimension.order_known
+                    )
         else:
             merged_metadata = None
         # Overlapping bands without overlap resolver will give an error in the backend

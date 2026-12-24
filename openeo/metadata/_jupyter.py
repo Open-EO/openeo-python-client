@@ -61,7 +61,8 @@ def repr_html_dimensions(dimensions: List[Dimension]) -> str:
         row = [dim.name, str(dim.type)]
         if isinstance(dim, BandDimension):
             labels = ", ".join(str(name) if name else "?" for name in dim.band_names)
-            row.extend([str(len(dim.bands)), "bands: " + labels])
+            prefix = "bands: " if dim.order_known else "bands (order unknown): "
+            row.extend([str(len(dim.bands)), prefix + labels])
         elif isinstance(dim, SpatialDimension):
             row.extend([_size_html(dim.size), f"extent: {repr(dim.extent)}"])
         elif isinstance(dim, TemporalDimension):
