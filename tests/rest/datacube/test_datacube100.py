@@ -26,6 +26,13 @@ from openeo.api.process import Parameter
 from openeo.internal.graph_building import PGNode
 from openeo.internal.process_graph_visitor import ProcessGraphVisitException
 from openeo.internal.warnings import UserDeprecationWarning
+from openeo.metadata import (
+    Band,
+    BandDimension,
+    CubeMetadata,
+    SpatialDimension,
+    TemporalDimension,
+)
 from openeo.processes import ProcessBuilder
 from openeo.rest import OpenEoClientException
 from openeo.rest.connection import Connection
@@ -192,17 +199,6 @@ PROJJSON_FOR_EPSG23631 = {
     "id": {"authority": "EPSG", "code": 32631},
 }
 
-
-def _get_normalizable_crs_inputs():
-    """
-    Dynamic (proj version based) generation of supported CRS inputs (to normalize).
-    :return:
-    """
-    yield "EPSG:32631"
-    yield 32631
-    yield "32631"
-    yield "+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs"  # is also EPSG:32631, in proj format
-    yield WKT2_FOR_EPSG23631
 
 
 def _get_leaf_node(cube: DataCube) -> dict:
@@ -561,7 +557,18 @@ def test_aggregate_spatial_types(con100: Connection, polygon, expected_geometrie
     }
 
 
-@pytest.mark.parametrize("crs", _get_normalizable_crs_inputs())
+@pytest.mark.parametrize(
+    "crs",
+    [
+        "EPSG:32631",
+        32631,
+        "32631",
+        "+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs",  # is also EPSG:32631, in proj format
+        WKT2_FOR_EPSG23631,
+        PROJJSON_FOR_EPSG23631,
+        json.dumps(PROJJSON_FOR_EPSG23631),
+    ],
+)
 def test_aggregate_spatial_with_crs(con100: Connection, recwarn, crs: str):
     img = con100.load_collection("S2")
     polygon = shapely.geometry.box(0, 0, 1, 1)
@@ -588,36 +595,6 @@ def test_aggregate_spatial_with_crs(con100: Connection, recwarn, crs: str):
     }
 
 
-@pytest.mark.skipif(
-    pyproj.__version__ < ComparableVersion("3.3.0"),
-    reason="PROJJSON format support requires pyproj 3.3.0 or higher",
-)
-@pytest.mark.parametrize("crs", [PROJJSON_FOR_EPSG23631, json.dumps(PROJJSON_FOR_EPSG23631)])
-def test_aggregate_spatial_with_crs_as_projjson(con100: Connection, recwarn, crs):
-    """Separate test coverage for PROJJSON, so we can skip it for Python versions below 3.8"""
-    img = con100.load_collection("S2")
-    polygon = shapely.geometry.box(0, 0, 1, 1)
-    masked = img.aggregate_spatial(geometries=polygon, reducer="mean", crs=crs)
-    warnings = [str(w.message) for w in recwarn]
-    assert f"Geometry with non-Lon-Lat CRS {crs!r} is only supported by specific back-ends." in warnings
-    assert sorted(masked.flat_graph().keys()) == ["aggregatespatial1", "loadcollection1"]
-    assert masked.flat_graph()["aggregatespatial1"] == {
-        "process_id": "aggregate_spatial",
-        "arguments": {
-            "data": {"from_node": "loadcollection1"},
-            "geometries": {
-                "type": "Polygon",
-                "coordinates": (((1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0)),),
-                "crs": {"properties": {"name": "EPSG:32631"}, "type": "name"},
-            },
-            "reducer": {
-                "process_graph": {
-                    "mean1": {"process_id": "mean", "arguments": {"data": {"from_parameter": "data"}}, "result": True}
-                }
-            },
-        },
-        "result": True,
-    }
 
 
 @pytest.mark.parametrize(
@@ -906,7 +883,18 @@ def test_mask_polygon_types(con100: Connection, polygon, expected_mask):
     }
 
 
-@pytest.mark.parametrize("crs", _get_normalizable_crs_inputs())
+@pytest.mark.parametrize(
+    "crs",
+    [
+        "EPSG:32631",
+        32631,
+        "32631",
+        "+proj=utm +zone=31 +datum=WGS84 +units=m +no_defs",  # is also EPSG:32631, in proj format
+        WKT2_FOR_EPSG23631,
+        PROJJSON_FOR_EPSG23631,
+        json.dumps(PROJJSON_FOR_EPSG23631),
+    ],
+)
 def test_mask_polygon_with_crs(con100: Connection, recwarn, crs: str):
     img = con100.load_collection("S2")
     polygon = shapely.geometry.box(0, 0, 1, 1)
@@ -928,33 +916,6 @@ def test_mask_polygon_with_crs(con100: Connection, recwarn, crs: str):
         "result": True,
     }
 
-
-@pytest.mark.skipif(
-    pyproj.__version__ < ComparableVersion("3.3.0"),
-    reason="PROJJSON format support requires pyproj 3.3.0 or higher",
-)
-@pytest.mark.parametrize("crs", [PROJJSON_FOR_EPSG23631, json.dumps(PROJJSON_FOR_EPSG23631)])
-def test_mask_polygon_with_crs_as_projjson(con100: Connection, recwarn, crs):
-    """Separate test coverage for PROJJSON, so we can skip it for Python versions below 3.8"""
-    img = con100.load_collection("S2")
-    polygon = shapely.geometry.box(0, 0, 1, 1)
-    masked = img.mask_polygon(mask=polygon, srs=crs)
-    warnings = [str(w.message) for w in recwarn]
-    assert f"Geometry with non-Lon-Lat CRS {crs!r} is only supported by specific back-ends." in warnings
-    assert sorted(masked.flat_graph().keys()) == ["loadcollection1", "maskpolygon1"]
-    assert masked.flat_graph()["maskpolygon1"] == {
-        "process_id": "mask_polygon",
-        "arguments": {
-            "data": {"from_node": "loadcollection1"},
-            "mask": {
-                "type": "Polygon",
-                "coordinates": (((1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0)),),
-                # All listed test inputs for crs should be converted to "EPSG:32631"
-                "crs": {"type": "name", "properties": {"name": "EPSG:32631"}},
-            },
-        },
-        "result": True,
-    }
 
 
 def test_mask_polygon_parameter(con100: Connection):
@@ -1310,6 +1271,89 @@ def test_add_dimension(con100):
             "result": True,
         },
     }
+
+
+@pytest.mark.parametrize(
+    ["name", "add_dimension_kwargs", "expected_type"],
+    [
+        # Type inferred from a common dimension name
+        ("bands", {}, "bands"),
+        ("x", {}, "spatial"),
+        ("y", {}, "spatial"),
+        ("z", {}, "spatial"),
+        ("t", {}, "temporal"),
+        ("time", {}, "temporal"),
+        ("temporal", {}, "temporal"),
+        ("geometry", {}, "geometry"),
+        # Not a common name: unchanged behavior
+        ("james_band", {}, None),
+        # Explicit type wins over inference
+        ("bands", {"type": "bands"}, "bands"),
+        ("bands", {"type": "other"}, None),
+        ("x", {"type": "spatial"}, "spatial"),
+        # Explicit `None` opts out of inference
+        ("bands", {"type": None}, None),
+    ],
+)
+def test_add_dimension_type_inference(con100, caplog, name, add_dimension_kwargs, expected_type):
+    cube = con100.load_collection("S1", fetch_metadata=False)
+
+    with caplog.at_level(logging.INFO, logger="openeo.rest.datacube"):
+        result = cube.add_dimension(name=name, label="coh_VV_amp", **add_dimension_kwargs)
+
+    inferred = "type" not in add_dimension_kwargs and expected_type is not None
+    if inferred:
+        assert caplog.record_tuples == [
+            (
+                "openeo.rest.datacube",
+                logging.INFO,
+                f"add_dimension(name={name!r}): inferred type={expected_type!r} from dimension name",
+            )
+        ]
+    else:
+        assert caplog.records == []
+
+    # An explicitly given type is passed on as is, an inferred type is only present when there is a match.
+    arguments_type = add_dimension_kwargs.get("type", expected_type)
+    expected_arguments = {
+        "data": {"from_node": "loadcollection1"},
+        "name": name,
+        "label": "coh_VV_amp",
+    }
+    if arguments_type is not None:
+        expected_arguments["type"] = arguments_type
+    assert result.flat_graph()["adddimension1"] == {
+        "process_id": "add_dimension",
+        "arguments": expected_arguments,
+        "result": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ["name", "add_dimension_kwargs", "expected_band_dimension", "expected_geometry_dimension"],
+    [
+        ("bands", {}, True, False),
+        ("bands", {"type": "other"}, False, False),
+        ("bands", {"type": None}, False, False),
+        ("geometry", {}, False, True),
+        ("my_dim", {}, False, False),
+        ("my_dim", {"type": "bands"}, True, False),
+    ],
+)
+def test_add_dimension_metadata_type_inference(
+    con100, name, add_dimension_kwargs, expected_band_dimension, expected_geometry_dimension
+):
+    # Only dimension names are used that are not already taken by the test collection's metadata,
+    # as adding a dimension with an existing name is not allowed.
+    cube = con100.load_collection("S1", fetch_metadata=True).reduce_bands(reducer="mean")
+
+    result = cube.add_dimension(name=name, label="coh_VV_amp", **add_dimension_kwargs)
+
+    assert result.metadata.dimension_names()[-1] == name
+    assert result.metadata.has_band_dimension() == expected_band_dimension
+    assert result.metadata.has_geometry_dimension() == expected_geometry_dimension
+    if expected_band_dimension:
+        assert result.metadata.band_names == ["coh_VV_amp"]
 
 
 def test_drop_dimension(con100):
@@ -4690,3 +4734,46 @@ def test_aggregate_spatial_and_merge_again(con100):
     )
     merged = cube.merge_cubes(rasterized)
     assert merged.metadata.band_names == ["B02", "B03", "B02-mean", "B03-mean"]
+
+
+def test_dimension_sizes_dropped_by_temporal_aggregation(con100):
+    metadata = CubeMetadata(dimensions=[TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=12)])
+    cube = DataCube(PGNode("load_collection", id="S2"), connection=con100, metadata=metadata)
+    assert cube.rename_dimension("t", "time").metadata.temporal_dimension.size == 12
+    assert cube.aggregate_temporal_period("month", reducer="mean").metadata.temporal_dimension.size is None
+
+
+def test_dimension_sizes_invalidation(con100):
+    metadata = CubeMetadata(
+        dimensions=[
+            SpatialDimension(name="x", extent=[0, 10], size=100),
+            SpatialDimension(name="y", extent=[0, 10], size=200),
+            TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=12),
+            BandDimension(name="bands", bands=[Band("B02")]),
+        ]
+    )
+    cube = DataCube(PGNode("load_collection", id="S2"), connection=con100, metadata=metadata)
+
+    def sizes(c: DataCube) -> list:
+        return [getattr(d, "size", None) for d in c.metadata._dimensions]
+
+    assert sizes(cube.apply_dimension("mean", dimension="t")) == [100, 200, None, None]
+    intervals = [["2024-01-01", "2024-01-10"], ["2024-01-10", "2024-01-20"]]
+    assert sizes(cube.aggregate_temporal(intervals, reducer="mean")) == [100, 200, 2, None]
+
+    other = DataCube(
+        PGNode("load_collection", id="S1"),
+        connection=con100,
+        metadata=CubeMetadata(
+            dimensions=[
+                SpatialDimension(name="x", extent=[0, 10], size=300),
+                SpatialDimension(name="y", extent=[0, 10], size=200),
+                TemporalDimension(name="t", extent=["2024-01-01", "2024-02-01"], size=5),
+                BandDimension(name="bands", bands=[Band("VV")]),
+            ]
+        ),
+    )
+    assert sizes(cube.resample_cube_temporal(other)) == [100, 200, 5, None]
+    monthly = cube.aggregate_temporal_period("month", reducer="mean")
+    assert sizes(cube.resample_cube_temporal(monthly)) == [100, 200, None, None]
+    assert sizes(cube.merge_cubes(other)) == [None, None, None, None]

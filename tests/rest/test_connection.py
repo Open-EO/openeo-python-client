@@ -23,11 +23,11 @@ from openeo import BatchJob
 from openeo.api.process import Parameter
 from openeo.internal.graph_building import FlatGraphableMixin, PGNode
 from openeo.metadata import (
-    _PYSTAC_1_9_EXTENSION_INTERFACE,
     Band,
     BandDimension,
     CubeMetadata,
     TemporalDimension,
+    _EmptyExtent,
 )
 from openeo.rest import (
     CapabilitiesException,
@@ -988,7 +988,7 @@ def test_authenticate_oidc_authorization_code_100_multiple_success(requests_mock
     [
         (False, ["openid", "email"], "openid"),
         (False, ["openid", "email", "offline_access"], "openid"),
-        (True, ["openid", "email"], "openid"),
+        (True, ["openid", "email"], "offline_access openid"),
         (True, ["openid", "email", "offline_access"], "offline_access openid"),
     ]
 )
@@ -1364,7 +1364,7 @@ def test_authenticate_oidc_resource_owner_password_credentials_client_from_confi
     [
         (False, ["openid", "email"], "openid"),
         (False, ["openid", "email", "offline_access"], "openid"),
-        (True, ["openid", "email"], "openid"),
+        (True, ["openid", "email"], "offline_access openid"),
         (True, ["openid", "email", "offline_access"], "offline_access openid"),
     ]
 )
@@ -1774,9 +1774,7 @@ def test_authenticate_oidc_device_flow_pkce_store_refresh_token(requests_mock, o
         ]
     })
 
-    expected_fields = {
-        "scope": "openid", "code_verifier": True, "code_challenge": True
-    }
+    expected_fields = {"scope": "offline_access openid", "code_verifier": True, "code_challenge": True}
     oidc_issuer = "https://auth.test"
     oidc_mock = OidcMock(
         requests_mock=requests_mock,
@@ -1971,7 +1969,7 @@ def test_authenticate_oidc_auto_no_existing_refresh_token(
         oidc_issuer=issuer,
         expected_fields={
             "refresh_token": "unkn0wn",
-            "scope": "openid",
+            "scope": "offline_access openid",
             "code_verifier": True if expect_pkce else ABSENT,
             "code_challenge": True if expect_pkce else ABSENT,
         }
@@ -2016,7 +2014,7 @@ def test_authenticate_oidc_auto_expired_refresh_token(
         oidc_issuer=issuer,
         expected_fields={
             "refresh_token": "unkn0wn",
-            "scope": "openid",
+            "scope": "offline_access openid",
             "code_verifier": True if expect_pkce else ABSENT,
             "code_challenge": True if expect_pkce else ABSENT,
         }
@@ -2225,7 +2223,7 @@ def test_authenticate_oidc_auto_renew_expired_access_token_initial_device_code(
         expected_client_id=client_id,
         oidc_issuer=oidc_issuer,
         expected_fields={
-            "scope": "openid",
+            "scope": "offline_access openid",
             "code_verifier": True,
             "code_challenge": True,
         },
@@ -2323,7 +2321,7 @@ def test_authenticate_oidc_auto_renew_expired_access_token_invalid_refresh_token
         expected_client_id=client_id,
         oidc_issuer=oidc_issuer,
         expected_fields={
-            "scope": "openid",
+            "scope": "offline_access openid",
             "code_verifier": True,
             "code_challenge": True,
         },
@@ -2664,7 +2662,7 @@ def test_try_access_token_refresh_initial_device_code(
         expected_client_id=client_id,
         oidc_issuer=oidc_issuer,
         expected_fields={
-            "scope": "openid",
+            "scope": "offline_access openid",
             "code_verifier": True,
             "code_challenge": True,
         },
@@ -3374,10 +3372,6 @@ class TestLoadStac:
             },
         }
 
-    @pytest.mark.skipif(
-        not _PYSTAC_1_9_EXTENSION_INTERFACE,
-        reason="No backport of implementation/test below PySTAC 1.9 extension interface",
-    )
     @pytest.mark.parametrize(
         ["collection_extent", "dim_extent"],
         [
@@ -3493,6 +3487,7 @@ class TestLoadStac:
             "url": stac_ref,
         }
 
+
     @pytest.mark.parametrize(
         ["bands", "has_band_dimension", "expected_pg_args", "expected_warnings"],
         [
@@ -3502,7 +3497,6 @@ class TestLoadStac:
                 {},
                 [
                     "bands_from_stac_collection: consulting items for band metadata",
-                    "bands_from_stac_collection: no band name source found",
                 ],
             ),
             (
@@ -3511,7 +3505,6 @@ class TestLoadStac:
                 {"bands": ["B02", "B03"]},
                 [
                     "bands_from_stac_collection: consulting items for band metadata",
-                    "bands_from_stac_collection: no band name source found",
                     "Bands ['B02', 'B03'] were specified in `load_stac`, but no band dimension was detected in the STAC metadata. Working with band dimension and specified bands.",
                 ],
             ),
@@ -3885,6 +3878,23 @@ class TestLoadStac:
                 "result": True,
             },
         }
+
+    @pytest.mark.parametrize(
+        ["extent", "expected"],
+        [
+            (["2026-02-01", "2026-02-20"], ("2026-02-01T00:00:00Z", "2026-02-20T00:00:00Z")),
+            (["2024-09-01", "2025-05-05"], ("2025-01-01T00:00:00Z", "2025-05-05T00:00:00Z")),
+            (["2020-01-01", "2020-01-10"], _EmptyExtent()),
+        ],
+    )
+    def test_load_stac_temporal_extent_metadata(self, dummy_backend, build_stac_ref, extent, expected):
+        stac_ref = build_stac_ref(
+            StacDummyBuilder.collection(
+                cube_dimensions={"t": {"type": "temporal", "extent": ["2025-01-01", "2026-06-06"]}}
+            )
+        )
+        cube = dummy_backend.connection.load_stac(stac_ref, temporal_extent=extent)
+        assert cube.metadata.temporal_dimension.extent == expected
 
 
 @pytest.mark.parametrize(
@@ -4931,11 +4941,7 @@ def test_connect_auto_auth_from_config_oidc_device_code(
             },
         )
 
-    expected_fields = {
-        "scope": "openid",
-        "code_verifier": True,
-        "code_challenge": True
-    }
+    expected_fields = {"scope": "offline_access openid", "code_verifier": True, "code_challenge": True}
     oidc_mock = OidcMock(
         requests_mock=requests_mock,
         expected_grant_type="urn:ietf:params:oauth:grant-type:device_code",

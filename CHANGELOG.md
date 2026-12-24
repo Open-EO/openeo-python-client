@@ -4,22 +4,98 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-
 ## [Unreleased]
+
+### Added
+- Jupyter rendering of cube metadata now shows estimated sizes (`≈`) of the spatial and temporal dimensions, based on STAC metadata and a quick STAC API search (`load_stac`, and `load_collection` with a `derived_from` link). This is an initial, best-effort implementation: estimates may deviate or be missing. ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Add `DataCube.inspect()` helper for the openEO `inspect` process. ([#795](https://github.com/Open-EO/openeo-python-client/issues/795))
+
+### Changed
+
+- `DataCube.add_dimension()` now infers the dimension type from common dimension names when `type` is not specified: "x", "y" and "z" are spatial, "t", "time" and "temporal" are temporal, "bands" is a band dimension and "geometry" a geometry dimension. Previously such dimensions were silently added as type "other". An explicitly given `type` (including `None` or "other") still takes precedence ([#796](https://github.com/Open-EO/openeo-python-client/issues/796)).
+
+### Removed
+
+### Fixed
+
+- Avoid non-actionable warnings about missing STAC cube dimensions or band metadata and unordered item assets. ([#1004](https://github.com/Open-EO/openeo-python-client/issues/1004))
+
+
+## [0.55.1] - 2026-12-03
+
+### Removed
+
+- `BatchJob.logs()`: remove the `audience` parameter introduced in 0.55.0. The client no longer requests a log audience (0.55.0 requested `"all"`, which some back-ends reject), so job logs, including the error logs shown by `execute_batch`/`start_and_wait`, are always the user (non-developer) logs.
+
+
+## [0.55.0] - 2026-12-01
+
+### Added
+
+- Richer (HTML based) representation of cube dimension metadata in Jupyter context ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Add `group_geometries` helper in `openeo.extra.job_management` to group geometries (e.g. sample locations) into spatially clustered batches for job splitting, optionally per tile of a tile grid.
+- Official support for Python 3.15 (now included in unit test matrix on GitHub Actions)
+- Docs: add "Geospatial AI Playbook" to the cookbook, a guide to ML workflows with openEO (reference data, feature extraction, model deployment, validation, upscaling) ([#966](https://github.com/Open-EO/openeo-python-client/pull/966))
+
+### Fixed
+
+- Spatiotemporal filtering is now reflected more accurately in `DataCube.metadata` (it no longer always carries forward the full original collection extent). The client-side result is a best-effort approximation of backend behavior. When there is a limitation in that simulation (not only because of a shortcoming in implementation, but also because of fundamental unknowns, e.g. parameterized UDP construction), that uncertainty is represented explicitly (e.g. through a `_NonConcreteExtent` instance) instead of misleading fallbacks. ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Improve compatibility with oschmod 0.5.0 on Windows ([#967](https://github.com/Open-EO/openeo-python-client/issues/967)).
+- `STACAPIJobDatabase`: ensure `item_id` values are strings (e.g. when falling back to the dataframe index), as required for STAC item ids ([#792](https://github.com/Open-EO/openeo-python-client/issues/792)).
+- Support pandas 3: lift the `pandas<3` cap, accept the `pandas.Series` annotation path in UDFs, and keep `MultiBackendJobManager` string columns assignable when they start out as all-NaN ([#856](https://github.com/Open-EO/openeo-python-client/issues/856)).
+
+
+## [0.54.0] - 2026-10-28
+
+### Changed
+
+- Ranged downloads (e.g. of batch job results) no longer implement their own retry loop; transient failures are retried by the standard urllib3 retry configuration of the connection's session ([#934](https://github.com/Open-EO/openeo-python-client/issues/934))
+- Replaced improper `CollectionMetadata` usage with `CubeMetadata`. `CollectionMetadata` describes the metadata of a whole openEO/STAC collection, while `CubeMetadata` describes the specific dimension metadata of a concrete cube being processed. (Related to [464](https://github.com/Open-EO/openeo-python-client/issues/464), [#949](https://github.com/Open-EO/openeo-python-client/issues/949), [#827](https://github.com/Open-EO/openeo-python-client/issues/827).)
+  - The `metadata` attribute of `DataCube`/`VectorCube` is now a `CubeMetadata` object instead of misleading `CollectionMetadata`.
+  - The `apply_metadata()` UDF signature changed to use `CubeMetadata` as input and output type annotation.
+
+### Fixed
+
+- `openeo.testing.results`: pixels that are nodata (NaN) in `actual` or `expected`, but not both, are now detected,
+  reported as a separate "Nodata (NaN) mismatch" issue, and taken into account by `pixel_tolerance` checks.
+
+
+## [0.53.0] - 2026-10-06
+
+### Changed
+
+- Convert setup.py to pyproject.toml ([#920](https://github.com/Open-EO/openeo-python-client/issues/920))
+- Make `_DerivedFrom._from_url` more resilient against unresolvable/unparsable `derived_from` links ([#928](https://github.com/Open-EO/openeo-python-client/issues/928), eu-cdse/openeo-cdse-infra#1338)
+- `download_url()`: favor explicit HEAD status check over unhelpful auto-check ([#939](https://github.com/Open-EO/openeo-python-client/issues/939))
+- Modernize Xarray version support: remove `<2025.0.2` upper limit but require at least `2024.07.0` ([#721](https://github.com/Open-EO/openeo-python-client/issues/721))
+- `MultiBackendJobManager`: all fields reported under "usage" in the job metadata are now dynamically included as columns in the job database, instead of only the hardcoded "cpu", "memory" and "duration" fields (which are no longer predefined columns)
+
+### Removed
+
+- Drop support for Python 3.8 (require at least Python 3.9, [#717](https://github.com/Open-EO/openeo-python-client/issues/717))
+
+### Fixed
+
+- `metadata_from_stac()` now keeps declared STAC `cube:dimensions` as the dimension source of truth and handles STAC 1.1 common `bands` metadata without requiring the datacube extension ([#743](https://github.com/Open-EO/openeo-python-client/issues/743), [#867](https://github.com/Open-EO/openeo-python-client/pull/867)).
+
+
+## [0.52.0] - 2026-09-08
 
 ### Added
 
 - Added `AGENTS.md` with guidance for AI coding agents contributing to this project, including a request to disclose AI assistance in PRs ([#923](https://github.com/Open-EO/openeo-python-client/issues/923))
 - Add a `py.typed` to indicate to type checkers that the package contains type annotations.
-- Add `DataCube.inspect()` helper for the openEO `inspect` process. ([#795](https://github.com/Open-EO/openeo-python-client/issues/795))
+- Support document based "derived_from" links in `openeo.testing.results` ([#928](https://github.com/Open-EO/openeo-python-client/issues/928))
+- Add `JobResults.download_as_collection()` (experimental) to download job results as a self-contained STAC collection with rewritten hrefs, including a template system to fine-tune file names and paths ([#931](https://github.com/Open-EO/openeo-python-client/issues/931))
 
 ### Changed
 
 - Lookup collection queryables only when property filtering is actually used in `load_collection` ([#926](https://github.com/Open-EO/openeo-python-client/issues/926))
 
-### Removed
-
 ### Fixed
+
+- Clarify UDF documentation on required function type annotations. ([#757](https://github.com/Open-EO/openeo-python-client/issues/757))
+- `OidcProviderInfo` no longer drops requested OIDC scopes (including the "offline_access" scope used for refresh tokens) that are not listed in the provider's `scopes_supported` discovery field, which made it impossible to authenticate against such providers. ([#930](https://github.com/Open-EO/openeo-python-client/issues/930))
 
 
 ## [0.51.0] - 2026-07-16

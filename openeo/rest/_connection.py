@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from pathlib import Path
 from typing import Iterable, Optional, Union
 
 import requests
@@ -10,9 +11,21 @@ from requests import Response
 from requests.auth import AuthBase
 
 import openeo
-from openeo.rest import OpenEoApiError, OpenEoApiPlainError, OpenEoRestError
+from openeo.rest import (
+    DEFAULT_DOWNLOAD_CHUNK_SIZE,
+    DEFAULT_DOWNLOAD_RANGE_SIZE,
+    OpenEoApiError,
+    OpenEoApiPlainError,
+    OpenEoRestError,
+)
 from openeo.rest.auth.auth import NullAuth
-from openeo.util import ContextTimer, ensure_list, str_truncate, url_join
+from openeo.util import (
+    ContextTimer,
+    ensure_list,
+    ensure_parent_dir_for,
+    str_truncate,
+    url_join,
+)
 from openeo.utils.http import HTTP_502_BAD_GATEWAY, session_with_retries
 
 _log = logging.getLogger(__name__)
@@ -74,7 +87,7 @@ class RestApiConnection:
     def build_url(self, path: str):
         return url_join(self._root_url, path)
 
-    def _merged_headers(self, headers: dict) -> dict:
+    def _merged_headers(self, headers: Union[dict, None]) -> dict:
         """Merge default headers with given headers"""
         result = self.default_headers.copy()
         if headers:
@@ -262,3 +275,50 @@ class RestApiConnection:
 
     def __repr__(self):
         return "<{c} to {r!r} with {a}>".format(c=type(self).__name__, r=self._root_url, a=type(self.auth).__name__)
+
+    def download_url(
+        self,
+        url: str,
+        target: Path,
+        *,
+        chunk_size: int = DEFAULT_DOWNLOAD_CHUNK_SIZE,
+        range_size: int = DEFAULT_DOWNLOAD_RANGE_SIZE,
+    ) -> None:
+        head = self.head(url, stream=True, check_error=False)
+        if head.ok and head.headers.get("Accept-Ranges") == "bytes" and "Content-Length" in head.headers:
+            file_size = int(head.headers["Content-Length"])
+            self._download_ranged(
+                url=url, target=target, file_size=file_size, chunk_size=chunk_size, range_size=range_size
+            )
+        else:
+            self._download_all_at_once(url=url, target=target, chunk_size=chunk_size)
+
+    def _download_all_at_once(self, url: str, target: Path, *, chunk_size: int = DEFAULT_DOWNLOAD_CHUNK_SIZE) -> None:
+        with self.get(path=url, stream=True) as r:
+            r.raise_for_status()
+            ensure_parent_dir_for(target)
+            with target.open("wb") as f:
+                for block in r.iter_content(chunk_size=chunk_size):
+                    f.write(block)
+
+    def _download_ranged(
+        self,
+        url: str,
+        target: Path,
+        file_size: int,
+        *,
+        chunk_size: int = DEFAULT_DOWNLOAD_CHUNK_SIZE,
+        range_size: int = DEFAULT_DOWNLOAD_RANGE_SIZE,
+    ) -> None:
+        # No per-range retry loop here: the connection's session is expected
+        # to have urllib3 Retry mounted (as done by default in
+        # openeo.connect), so transient failures are retried there.
+        ensure_parent_dir_for(target)
+        with target.open("wb") as f:
+            for from_byte_index in range(0, file_size, range_size):
+                to_byte_index = min(from_byte_index + range_size - 1, file_size - 1)
+                range_headers = {"Range": f"bytes={from_byte_index}-{to_byte_index}"}
+                with self.get(path=url, headers=range_headers, stream=True) as r:
+                    r.raise_for_status()
+                    for block in r.iter_content(chunk_size=chunk_size):
+                        f.write(block)
