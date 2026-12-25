@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Avoid non-actionable warnings about missing STAC cube dimensions or band metadata and unordered item assets. ([#1004](https://github.com/Open-EO/openeo-python-client/issues/1004))
+- `apply_timeseries` UDFs now receive a pandas Series indexed with the time labels of the cube, as documented, instead of a plain numpy array. UDFs can still return a pandas Series or a plain array. Note that existing UDFs that relied on numpy behavior might need an update, e.g. use `series.iloc[0]` instead of `series[0]`, or work with `series.values`. ([#341](https://github.com/Open-EO/openeo-python-client/issues/341))
 
 
 ## [0.55.1] - 2026-12-03

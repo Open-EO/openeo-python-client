@@ -234,6 +234,95 @@ def test_run_udf_code_apply_timeseries_tb():
     }
 
 
+def _apply_timeseries_input_cube(dims=("t", "x"), coords=None) -> XarrayDataCube:
+    """Build float cube with 4 time steps and 2 pixels: [0, 1, 4, 9] and [10, 11, 14, 19]"""
+    data = numpy.array([[0.0, 10.0], [1.0, 11.0], [4.0, 14.0], [9.0, 19.0]])
+    if dims[0] == "x":
+        data = data.T
+    return XarrayDataCube(xarray.DataArray(data, dims=dims, coords=coords))
+
+
+@pytest.mark.parametrize(
+    ["dims", "coords", "expected_index"],
+    [
+        (
+            ("t", "x"),
+            {"t": pandas.to_datetime(["2020-08-01", "2020-08-03", "2020-08-11", "2020-08-21"])},
+            pandas.to_datetime(["2020-08-01", "2020-08-03", "2020-08-11", "2020-08-21"]),
+        ),
+        (
+            ("x", "time"),
+            {"time": pandas.to_datetime(["2020-08-01", "2020-08-03", "2020-08-11", "2020-08-21"])},
+            pandas.to_datetime(["2020-08-01", "2020-08-03", "2020-08-11", "2020-08-21"]),
+        ),
+        (("t", "x"), {"t": [2018, 2019, 2020, 2021]}, pandas.Index([2018, 2019, 2020, 2021])),
+        (("t", "x"), None, pandas.RangeIndex(4)),
+    ],
+)
+def test_run_udf_code_apply_timeseries_gets_pandas_series(dims, coords, expected_index):
+    """https://github.com/Open-EO/openeo-python-client/issues/341"""
+    udf_code = textwrap.dedent("""
+        import pandas as pd
+        def apply_timeseries(series: pd.Series, context: dict) -> pd.Series:
+            context["received"].append(series)
+            return series
+    """)
+    received = []
+    cube = _apply_timeseries_input_cube(dims=dims, coords=coords)
+    udf_data = UdfData(datacube_list=[cube], user_context={"received": received})
+    result = run_udf_code(code=udf_code, data=udf_data)
+
+    assert [type(s) for s in received] == [pandas.Series, pandas.Series]
+    assert [s.tolist() for s in received] == [[0, 1, 4, 9], [10, 11, 14, 19]]
+    for series in received:
+        pandas.testing.assert_index_equal(series.index, expected_index, check_names=False)
+
+    (result_cube,) = result.get_datacube_list()
+    xarray.testing.assert_identical(result_cube.array, cube.array)
+
+
+@pytest.mark.parametrize(
+    ["expression", "expected"],
+    [
+        # Rolling window defined by number of observations
+        ("series.rolling(2, min_periods=1).mean()", [[0, 10], [0.5, 10.5], [2.5, 12.5], [6.5, 16.5]]),
+        # Rolling window and interpolation based on actual dates
+        ("series.rolling('3D').sum()", [[0, 10], [1, 21], [4, 14], [9, 19]]),
+        ("series.where(series % 10 != 1).interpolate('time')", [[0, 10], [0.8, 10.8], [4, 14], [9, 19]]),
+    ],
+)
+def test_run_udf_code_apply_timeseries_pandas_operations(expression, expected):
+    """https://github.com/Open-EO/openeo-python-client/issues/341"""
+    udf_code = textwrap.dedent(f"""
+        import pandas as pd
+        def apply_timeseries(series: pd.Series, context: dict) -> pd.Series:
+            return {expression}
+    """)
+    cube = _apply_timeseries_input_cube(
+        coords={"t": pandas.to_datetime(["2020-08-01", "2020-08-03", "2020-08-11", "2020-08-21"])}
+    )
+    result = run_udf_code(code=udf_code, data=UdfData(datacube_list=[cube]))
+    (result_cube,) = result.get_datacube_list()
+    xarray.testing.assert_allclose(result_cube.array, cube.array.copy(data=expected))
+
+
+@pytest.mark.parametrize("expression", ["series * 2", "series.values * 2", "np.multiply(series, 2)", "list(series * 2)"])
+def test_run_udf_code_apply_timeseries_return_types(expression):
+    """UDF can return a pandas Series, but also a plain array."""
+    udf_code = textwrap.dedent(f"""
+        import numpy as np
+        import pandas as pd
+        def apply_timeseries(series: pd.Series, context: dict) -> pd.Series:
+            return {expression}
+    """)
+    cube = _apply_timeseries_input_cube(
+        coords={"t": pandas.to_datetime(["2020-08-01", "2020-08-03", "2020-08-11", "2020-08-21"])}
+    )
+    result = run_udf_code(code=udf_code, data=UdfData(datacube_list=[cube]))
+    (result_cube,) = result.get_datacube_list()
+    xarray.testing.assert_identical(result_cube.array, cube.array * 2)
+
+
 def _ndvi(red, nir):
     return (nir - red) / (nir + red)
 
