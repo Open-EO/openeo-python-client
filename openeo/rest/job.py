@@ -11,7 +11,8 @@ import re
 import time
 import typing
 import urllib.parse
-from pathlib import Path
+import warnings
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Callable, Container, Dict, List, Literal, Optional, Union
 
 import requests
@@ -487,6 +488,8 @@ class ResultAsset:
         based on: asset key (which is not guaranteed to consist of filename-safe characters)
         and filename in href (if any)
         """
+        if local_path := self._make_filename_from_local_path():
+            return local_path
 
         if re.fullmatch(r"^[\w_.-]+\.[a-zA-Z0-9]{1,10}$", self.key):
             # Legacy mode: asset key already looks like a filename
@@ -503,6 +506,37 @@ class ResultAsset:
             if extension := _MEDIA_TYPE_EXTENSION_MAP.get(self.media_type):
                 filename += extension
         return filename
+
+    def _make_filename_from_local_path(self) -> Optional[str]:
+        if "file:local_path" not in self.metadata:
+            return None
+        local_path = self.metadata["file:local_path"]
+        reason = None
+        if not isinstance(local_path, str):
+            reason = "not a string"
+        elif "\\" in local_path:
+            reason = "contains backslash path separators"
+        else:
+            path = PurePosixPath(local_path)
+            if path.is_absolute():
+                reason = "is not relative"
+            elif any(p == ".." for p in path.parts):
+                reason = "contains parent directory references"
+            elif any(PureWindowsPath(p).drive for p in path.parts):
+                # On Windows, a part like "C:" would move the download out of the target directory.
+                reason = "contains a Windows drive"
+            else:
+                parts = [p for p in path.parts if p not in {"", "."}]
+                if parts:
+                    return str(Path(*parts))
+                reason = "does not contain a filename"
+
+        warnings.warn(
+            f"Ignoring invalid STAC file:local_path metadata value {local_path!r}: {reason}.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return None
 
     def download(
         self,
