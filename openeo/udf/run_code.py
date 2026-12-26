@@ -113,7 +113,9 @@ def _apply_timeseries_xarray(array: xarray.DataArray, callback: Callable[[Series
     along its time dimension (named "t" or "time")
 
     :param array: array to transform
-    :param callback: function that transforms a timeseries in another (same size)
+    :param callback: function that transforms a timeseries in another (same size).
+        It is called with a pandas Series that is indexed with the labels of the time dimension
+        and is expected to return a pandas Series or a plain array.
     :return: transformed array
     """
     # Make time dimension the last one, and flatten the rest
@@ -123,7 +125,9 @@ def _apply_timeseries_xarray(array: xarray.DataArray, callback: Callable[[Series
     orig_shape = input_series.shape
     input_series = input_series.reshape((-1, input_series.shape[-1]))
 
-    applied = numpy.asarray([callback(s) for s in input_series])
+    # Index each series with the time labels (falls back on a simple range if the time dimension has no labels).
+    time_index = array.get_index(array.dims[time_position])
+    applied = numpy.asarray([numpy.asarray(callback(Series(s, index=time_index))) for s in input_series])
 
     # Reshape to original shape
     applied = applied.reshape(orig_shape)
