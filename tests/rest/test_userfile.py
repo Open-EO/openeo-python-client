@@ -4,7 +4,7 @@ from pathlib import PurePosixPath
 import pytest
 
 import openeo
-from openeo.rest import OpenEoApiPlainError
+from openeo.rest import CapabilitiesException, OpenEoApiPlainError
 from openeo.rest.userfile import UserFile
 
 API_URL = "https://oeo.test"
@@ -12,9 +12,24 @@ API_URL = "https://oeo.test"
 
 @pytest.fixture
 def con100(requests_mock) -> openeo.Connection:
-    requests_mock.get(API_URL + "/", json={"api_version": "1.0.0"})
+    requests_mock.get(
+        API_URL + "/",
+        json={
+            "api_version": "1.0.0",
+            "endpoints": [
+                {"path": "/files", "methods": ["GET"]},
+                {"path": "/files/{path}", "methods": ["GET", "PUT", "DELETE"]},
+            ],
+        },
+    )
     con = openeo.connect(API_URL)
     return con
+
+
+@pytest.fixture
+def con100_without_file_support(requests_mock) -> openeo.Connection:
+    requests_mock.get(API_URL + "/", json={"api_version": "1.0.0"})
+    return openeo.connect(API_URL)
 
 
 class TestUserFile:
@@ -65,6 +80,14 @@ class TestUserFile:
             "size": 183142,
             "modified": "2017-01-01T09:36:18Z",
         }
+
+    def test_connection_list_files_unsupported(self, con100_without_file_support, requests_mock):
+        files_mock = requests_mock.get(API_URL + "/files", json={"files": []})
+
+        with pytest.raises(CapabilitiesException, match="does not support listing user files"):
+            con100_without_file_support.list_files()
+
+        assert files_mock.call_count == 0
 
     def test_upload(self, con100, tmp_path, requests_mock):
         source = tmp_path / "to-upload.txt"
@@ -156,6 +179,16 @@ class TestUserFile:
             "modified": "2018-01-03T10:55:29Z",
         }
 
+    def test_connection_upload_unsupported(self, con100_without_file_support, tmp_path, requests_mock):
+        source = tmp_path / "to-upload.txt"
+        source.write_bytes(b"hello world\n")
+        upload_mock = requests_mock.put(API_URL + "/files/to-upload.txt", json={})
+
+        with pytest.raises(CapabilitiesException, match="does not support uploading user files"):
+            con100_without_file_support.upload_file(source=source)
+
+        assert upload_mock.call_count == 0
+
     @pytest.mark.parametrize("status_code", [404, 500])
     def test_connection_upload_fail(self, con100, tmp_path, requests_mock, status_code):
         source = tmp_path / "foo.txt"
@@ -198,3 +231,28 @@ class TestUserFile:
         assert expected.exists()
         assert expected.read_bytes() == b"hello world\n"
         assert download_mock.call_count == 1
+
+    def test_download_unsupported(self, con100_without_file_support, requests_mock):
+        download_mock = requests_mock.get(API_URL + "/files/foo.txt", content=b"")
+        user_file = UserFile("foo.txt", connection=con100_without_file_support)
+
+        with pytest.raises(CapabilitiesException, match="does not support downloading user files"):
+            user_file.download()
+
+        assert download_mock.call_count == 0
+
+    def test_delete(self, con100, requests_mock):
+        delete_mock = requests_mock.delete(API_URL + "/files/foo.txt", status_code=204)
+
+        UserFile("foo.txt", connection=con100).delete()
+
+        assert delete_mock.call_count == 1
+
+    def test_delete_unsupported(self, con100_without_file_support, requests_mock):
+        delete_mock = requests_mock.delete(API_URL + "/files/foo.txt", status_code=204)
+        user_file = UserFile("foo.txt", connection=con100_without_file_support)
+
+        with pytest.raises(CapabilitiesException, match="does not support deleting user files"):
+            user_file.delete()
+
+        assert delete_mock.call_count == 0

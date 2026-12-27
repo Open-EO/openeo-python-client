@@ -1620,6 +1620,8 @@ class Connection(RestApiConnection):
 
         :return: List of the user-uploaded files.
         """
+        if not self.capabilities().supports_endpoint("/files", method="GET"):
+            raise CapabilitiesException("Backend does not support listing user files.")
         data = self.get("/files", expected_status=200).json()
         files = [UserFile.from_metadata(metadata=f, connection=self) for f in data.get("files", [])]
         federation_missing = federation_extension.get_federation_missing(data=data, resource_name="files")
@@ -1654,6 +1656,8 @@ class Connection(RestApiConnection):
         :param target: The desired path (which can contain a folder structure if desired) on the user workspace.
             If not set: defaults to the original filename (without any folder structure) of the local file .
         """
+        if not self.capabilities().supports_endpoint("/files/{path}", method="PUT"):
+            raise CapabilitiesException("Backend does not support uploading user files.")
         source = Path(source)
         target = target or source.name
         # TODO: support other non-path sources too: bytes, open file, url, ...
