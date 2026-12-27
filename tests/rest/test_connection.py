@@ -3539,22 +3539,32 @@ class TestLoadStac:
 
         assert caplog.messages == expected_warnings
 
-    def test_load_stac_band_filtering_no_band_metadata(self, dummy_backend, build_stac_ref, caplog):
+    @pytest.mark.parametrize(
+        "stac_collection",
+        [
+            StacDummyBuilder.collection(),
+            StacDummyBuilder.collection(
+                stac_version="1.0.0",
+                stac_extensions=["https://stac-extensions.github.io/item-assets/v1.0.0/schema.json"],
+                item_assets={
+                    "vv": {"roles": ["data"]},
+                    "vh": {"roles": ["data"]},
+                },
+            ),
+        ],
+    )
+    def test_load_stac_band_filtering_without_band_names(self, dummy_backend, build_stac_ref, caplog, stac_collection):
         caplog.set_level(logging.WARNING)
-        stac_ref = build_stac_ref(StacDummyBuilder.collection())
+        stac_ref = build_stac_ref(stac_collection)
 
-        cube = dummy_backend.connection.load_stac(stac_ref, bands=["B01", "B02"])
-        assert cube.metadata.band_names == ["B01", "B02"]
-        assert (
-            # TODO: better warning than confusing "not a subset of the bands []" ?
-            "The specified bands ['B01', 'B02'] in `load_stac` are not a subset of the bands [] found in the STAC metadata (unknown bands: ['B01', 'B02']). Working with specified bands as is."
-            in caplog.text
-        )
+        cube = dummy_backend.connection.load_stac(stac_ref, bands=["vv", "vh"])
+        assert cube.metadata.band_names == ["vv", "vh"]
+        assert "unknown bands" not in caplog.text
 
         cube.execute()
         assert dummy_backend.get_pg("load_stac")["arguments"] == {
             "url": stac_ref,
-            "bands": ["B01", "B02"],
+            "bands": ["vv", "vh"],
         }
 
     @pytest.mark.parametrize(

@@ -732,7 +732,7 @@ class CubeMetadata:
         return self._clone_and_update(dimensions=self._dimensions + [dim])
 
     def _ensure_band_dimension(
-        self, *, name: Optional[str] = None, bands: List[Union[Band, str]], warning: str
+        self, *, name: Optional[str] = None, bands: List[Union[Band, str]], warning: Optional[str]
     ) -> CubeMetadata:
         """
         Create new CubeMetadata object, ensuring a band dimension with given bands.
@@ -741,12 +741,11 @@ class CubeMetadata:
         For example, to overrule badly/incomplete detected band names from STAC metadata.
 
         .. note::
-            It is required to specify a warning message as this method is only intended
-            to be used as temporary stop-gap solution for use cases that are possibly not future-proof.
-            Enforcing a warning should make that clear and avoid that users unknowingly depend on
-            metadata handling behavior that is not guaranteed to be stable.
+            Specify a warning message when overriding existing band metadata. Pass ``None``
+            when no band names were available to compare against.
         """
-        _log.warning(warning or "ensure_band_dimension: overriding band dimension metadata with user-defined bands.")
+        if warning is not None:
+            _log.warning(warning)
         if name is None:
             # Preserve original band dimension name if possible
             name = self.band_dimension.name if self.has_band_dimension() else "bands"
