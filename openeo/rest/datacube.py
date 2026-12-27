@@ -543,9 +543,16 @@ class DataCube(_ProcessGraphAbstraction):
                         # Ideal case: bands requested by user correspond with bands extracted from metadata.
                         metadata = metadata.filter_bands(band_names=bands)
                     else:
+                        warning = (
+                            f"The specified bands {bands} in `load_stac` are not a subset of the bands "
+                            f"{metadata.band_dimension.band_names} found in the STAC metadata "
+                            f"(unknown bands: {unknown_bands}). Working with specified bands as is."
+                            if metadata.band_dimension.band_names
+                            else None
+                        )
                         metadata = metadata._ensure_band_dimension(
                             bands=bands,
-                            warning=f"The specified bands {bands} in `load_stac` are not a subset of the bands {metadata.band_dimension.band_names} found in the STAC metadata (unknown bands: {unknown_bands}). Working with specified bands as is.",
+                            warning=warning,
                         )
                 else:
                     metadata = metadata._ensure_band_dimension(
