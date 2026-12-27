@@ -4,7 +4,7 @@ import typing
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Optional, Union
 
-from openeo.rest import DEFAULT_DOWNLOAD_CHUNK_SIZE
+from openeo.rest import DEFAULT_DOWNLOAD_CHUNK_SIZE, CapabilitiesException
 from openeo.util import ensure_dir
 
 if typing.TYPE_CHECKING:
@@ -57,6 +57,8 @@ class UserFile:
              (in which case the file name advertised by backend will be used)
              or full file name. By default, the working directory will be used.
         """
+        if not self.connection.capabilities().supports_endpoint("/files/{path}", method="GET"):
+            raise CapabilitiesException("Backend does not support downloading user files.")
         response = self.connection.get(
             self._get_endpoint(), expected_status=200, stream=True
         )
@@ -91,6 +93,8 @@ class UserFile:
 
     def delete(self):
         """Delete the user-uploaded file from the user workspace on the back-end."""
+        if not self.connection.capabilities().supports_endpoint("/files/{path}", method="DELETE"):
+            raise CapabilitiesException("Backend does not support deleting user files.")
         self.connection.delete(self._get_endpoint(), expected_status=204)
 
     def to_dict(self) -> Dict[str, Any]:
