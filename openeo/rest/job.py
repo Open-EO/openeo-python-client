@@ -371,7 +371,8 @@ class BatchJob:
                 print(f"Your batch job {self.job_id!r} failed. Error logs:")
                 print(self.logs(level=logging.ERROR))
                 print(
-                    f"Full logs can be inspected in an openEO (web) editor or with `connection.job({self.job_id!r}).logs()`."
+                    f"Full logs can be inspected in an openEO (web) editor or with "
+                    f"`connection.job({self.job_id!r}).logs()`."
                 )
             raise JobFailedException(
                 f"Batch job {self.job_id!r} didn't finish successfully. Status: {status} (after {elapsed()}).",

@@ -4,10 +4,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-
 ## [Unreleased]
 
 ### Added
+- Jupyter rendering of cube metadata now shows estimated sizes (`≈`) of the spatial and temporal dimensions, based on STAC metadata and a quick STAC API search (`load_stac`, and `load_collection` with a `derived_from` link). This is an initial, best-effort implementation: estimates may deviate or be missing. ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+
+### Changed
+
+- `DataCube.add_dimension()` now infers the dimension type from common dimension names when `type` is not specified: "x", "y" and "z" are spatial, "t", "time" and "temporal" are temporal, "bands" is a band dimension and "geometry" a geometry dimension. Previously such dimensions were silently added as type "other". An explicitly given `type` (including `None` or "other") still takes precedence ([#796](https://github.com/Open-EO/openeo-python-client/issues/796)).
+
+### Removed
+
+### Fixed
+
+- Avoid non-actionable warnings about missing STAC cube dimensions or band metadata and unordered item assets. ([#1004](https://github.com/Open-EO/openeo-python-client/issues/1004))
+
+
+## [0.55.1] - 2026-12-03
+
+### Removed
+
+- `BatchJob.logs()`: remove the `audience` parameter introduced in 0.55.0. The client no longer requests a log audience (0.55.0 requested `"all"`, which some back-ends reject), so job logs, including the error logs shown by `execute_batch`/`start_and_wait`, are always the user (non-developer) logs.
+
+
+## [0.55.0] - 2026-12-01
+
+### Added
+
+- Richer (HTML based) representation of cube dimension metadata in Jupyter context ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Add `group_geometries` helper in `openeo.extra.job_management` to group geometries (e.g. sample locations) into spatially clustered batches for job splitting, optionally per tile of a tile grid.
+- Official support for Python 3.15 (now included in unit test matrix on GitHub Actions)
+- Docs: add "Geospatial AI Playbook" to the cookbook, a guide to ML workflows with openEO (reference data, feature extraction, model deployment, validation, upscaling) ([#966](https://github.com/Open-EO/openeo-python-client/pull/966))
+
+### Fixed
+
+- Spatiotemporal filtering is now reflected more accurately in `DataCube.metadata` (it no longer always carries forward the full original collection extent). The client-side result is a best-effort approximation of backend behavior. When there is a limitation in that simulation (not only because of a shortcoming in implementation, but also because of fundamental unknowns, e.g. parameterized UDP construction), that uncertainty is represented explicitly (e.g. through a `_NonConcreteExtent` instance) instead of misleading fallbacks. ([#827](https://github.com/Open-EO/openeo-python-client/issues/827))
+- Improve compatibility with oschmod 0.5.0 on Windows ([#967](https://github.com/Open-EO/openeo-python-client/issues/967)).
+- `STACAPIJobDatabase`: ensure `item_id` values are strings (e.g. when falling back to the dataframe index), as required for STAC item ids ([#792](https://github.com/Open-EO/openeo-python-client/issues/792)).
+- Support pandas 3: lift the `pandas<3` cap, accept the `pandas.Series` annotation path in UDFs, and keep `MultiBackendJobManager` string columns assignable when they start out as all-NaN ([#856](https://github.com/Open-EO/openeo-python-client/issues/856)).
+
+
+## [0.54.0] - 2026-10-28
 
 - Added `Parameter.temporal_extent()` helper to create a nullable `temporal_extent` parameter, compatible with the argument of the same name of `load_collection` ([#679](https://github.com/Open-EO/openeo-python-client/issues/679))
 
@@ -17,8 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replaced improper `CollectionMetadata` usage with `CubeMetadata`. `CollectionMetadata` describes the metadata of a whole openEO/STAC collection, while `CubeMetadata` describes the specific dimension metadata of a concrete cube being processed. (Related to [464](https://github.com/Open-EO/openeo-python-client/issues/464), [#949](https://github.com/Open-EO/openeo-python-client/issues/949), [#827](https://github.com/Open-EO/openeo-python-client/issues/827).)
   - The `metadata` attribute of `DataCube`/`VectorCube` is now a `CubeMetadata` object instead of misleading `CollectionMetadata`.
   - The `apply_metadata()` UDF signature changed to use `CubeMetadata` as input and output type annotation.
-
-### Removed
 
 ### Fixed
 

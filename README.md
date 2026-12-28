@@ -1,6 +1,6 @@
 
-![PyPI - Python Version](https://img.shields.io/pypi/pyversions/openeo)
-![Status](https://img.shields.io/pypi/status/openeo)
+[![PyPI - Python Version](https://img.shields.io/pypi/pyversions/openeo)](https://pypi.org/project/openeo/)
+[![Status](https://img.shields.io/pypi/status/openeo)](https://pypi.org/project/openeo/)
 [![Lint](https://github.com/Open-EO/openeo-python-client/actions/workflows/lint.yml/badge.svg?branch=master)](https://github.com/Open-EO/openeo-python-client/actions/workflows/lint.yml)
 [![Tests](https://github.com/Open-EO/openeo-python-client/actions/workflows/unittests.yml/badge.svg?branch=master)](https://github.com/Open-EO/openeo-python-client/actions/workflows/unittests.yml)
 [![PyPI](https://img.shields.io/pypi/v/openeo)](https://pypi.org/project/openeo/)

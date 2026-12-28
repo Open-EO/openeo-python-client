@@ -23,7 +23,7 @@ def fast_sleep(time_machine) -> typing.Iterator[Sleeper]:
     """
     Fixture using `time_machine` to make `sleep` instant and update the current time.
     """
-    with Sleeper().patch(time_machine=time_machine) as sleeper:
+    with Sleeper(max_real_sleep=0.01).patch(time_machine=time_machine) as sleeper:
         yield sleeper
 
 
