@@ -463,9 +463,10 @@ class Parameter:
         **kwargs,
     ) -> Parameter:
         """
-        Helper to easily create a 'temporal_extent' parameter, which is compatible with the ``load_collection``
-        argument of the same name: a temporal interval (two-element array with start and end date/date-time,
-        one of which can be null for an unbounded interval), or null to not filter temporally at all.
+        Helper to easily create a 'temporal_extent' parameter, which is compatible with the argument
+        of the same name of ``load_collection`` and ``load_stac``: a temporal interval (two-element array
+        with start and end date/date-time, one of which can be null for an unbounded interval),
+        or null to not filter temporally at all.
         In contrast, :py:meth:`temporal_interval` does not allow the parameter itself to be null.
 
         :param name: parameter name, which will be used to assign concrete values to.
@@ -474,9 +475,7 @@ class Parameter:
 
         See the generic :py:class:`Parameter` constructor for information on additional arguments (except ``schema``).
 
-        .. versionadded:: 0.54.0
-
-        .. seealso:: https://github.com/Open-EO/openeo-python-client/issues/679
+        .. versionadded:: 0.56.0
         """
         if description is None:
             description = textwrap.dedent(
