@@ -1,3 +1,5 @@
+import base64
+import json
 import logging
 import re
 import time
@@ -22,6 +24,7 @@ from openeo.rest.auth.oidc import (
     OidcResourceOwnerPasswordAuthenticator,
     QueuingRequestHandler,
     drain_queue,
+    jwt_decode,
 )
 from openeo.rest.auth.testing import ABSENT, OidcMock
 
@@ -304,6 +307,19 @@ def test_oidc_client_info_uses_device_flow_pkce_support(requests_mock):
     ]:
         client_info = OidcClientInfo(client_id=client_id, provider=provider)
         assert client_info.guess_device_flow_pkce_support() is expected
+
+
+@pytest.mark.parametrize("name", ["john", "~john?", "José", "明"])
+def test_jwt_decode(name):
+    def encode(data: dict) -> str:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    header = {"alg": "RS256"}
+    # Different lengths, to cover each kind of missing padding and each position in a base64 group.
+    for nonce in ["n0nc3", "n0nc3x", "n0nc3xy"]:
+        payload = {"nonce": nonce, "name": name}
+        assert jwt_decode(f"{encode(header)}.{encode(payload)}.s1gn6tur3") == (header, payload)
 
 
 
