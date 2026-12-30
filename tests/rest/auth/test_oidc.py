@@ -1,3 +1,5 @@
+import base64
+import json
 import logging
 import re
 import time
@@ -22,6 +24,7 @@ from openeo.rest.auth.oidc import (
     OidcResourceOwnerPasswordAuthenticator,
     QueuingRequestHandler,
     drain_queue,
+    jwt_decode,
 )
 from openeo.rest.auth.testing import ABSENT, OidcMock
 
@@ -55,6 +58,19 @@ def test_queuing_request_handler():
     queue = Queue()
     handle_request(QueuingRequestHandler.with_queue(queue), path="/foo/bar")
     assert list(drain_queue(queue)) == ['/foo/bar']
+
+
+def test_jwt_decode():
+    def encode(data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data).encode("ascii")).decode("ascii").rstrip("=")
+
+    header = encode({"alg": "none", "typ": "JWT"})
+    payload = encode({"sub": "???", "name": "~~~"})
+    assert "-" in payload and "_" in payload
+    token = f"{header}.{payload}."
+    decoded_header, decoded_payload = jwt_decode(token)
+    assert decoded_header == {"alg": "none", "typ": "JWT"}
+    assert decoded_payload == {"sub": "???", "name": "~~~"}
 
 
 @pytest.mark.slow

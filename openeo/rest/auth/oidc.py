@@ -222,7 +222,7 @@ def jwt_decode(token: str) -> Tuple[dict, dict]:
     """
 
     def _decode(data: str) -> dict:
-        decoded = base64.b64decode(data + "=" * (4 - len(data) % 4)).decode("ascii")
+        decoded = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("ascii")
         return json.loads(decoded)
 
     header, payload, signature = token.split(".")
