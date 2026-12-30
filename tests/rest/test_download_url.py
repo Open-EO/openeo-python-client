@@ -1,10 +1,12 @@
+import gzip
 from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
 import requests
+from urllib3.response import HTTPResponse
 
-from openeo.rest import OpenEoRestError
+from openeo.rest import OpenEoApiPlainError, OpenEoRestError
 from openeo.rest._connection import RestApiConnection
 
 URL = "https://example.invalid/result"
@@ -18,10 +20,12 @@ def response(status, body=b"", **headers):
     return result
 
 
-def download(target, *responses, ranged=True):
+def download(target, *responses, ranged=True, size=7, encoding=None):
     session = requests.Session()
     session.trust_env = False
-    headers = {"Accept-Ranges": "bytes", "Content-Length": "7"} if ranged else {}
+    headers = {"Accept-Ranges": "bytes", "Content-Length": str(size)} if ranged else {}
+    if encoding:
+        headers["Content-Encoding"] = encoding
     session.send = Mock(side_effect=[response(200, **headers), *responses])
     connection = RestApiConnection(URL, session=session)
     connection.download_url(URL, target, range_size=4, chunk_size=2)
@@ -32,7 +36,7 @@ def download(target, *responses, ranged=True):
 def test_download_ranges(tmp_path):
     target = tmp_path / "result"
     first = response(206, b"0123", **{"Content-Range": "bytes 0-3/7"})
-    last = response(206, b"456", **{"Content-Range": "bytes 4-6/7"})
+    last = response(206, b"456", **{"content-range": "Bytes 4-6/7"})
     assert download(target, first, last) == ["bytes=0-3", "bytes=4-6"]
     assert target.read_bytes() == b"0123456"
 
@@ -70,3 +74,35 @@ def test_download_without_ranges(tmp_path):
     target = tmp_path / "result"
     assert download(target, response(200, b"0123456"), ranged=False) == [None]
     assert target.read_bytes() == b"0123456"
+
+
+def test_download_empty_file(tmp_path):
+    target = tmp_path / "result"
+    assert download(target, size=0) == []
+    assert target.read_bytes() == b""
+
+
+def test_download_range_http_error(tmp_path):
+    with pytest.raises(OpenEoApiPlainError) as error:
+        download(tmp_path / "result", response(416, b"Range Not Satisfiable"))
+    assert error.value.http_status_code == 416
+
+
+@pytest.mark.parametrize("encoded_head", [True, False])
+def test_download_encoded_file(tmp_path, encoded_head):
+    target = tmp_path / "result"
+    body = gzip.compress(b"0123456")
+    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(body))}
+    full = response(200, **headers)
+    full.raw = HTTPResponse(body=BytesIO(body), headers=headers, preload_content=False)
+    if encoded_head:
+        assert download(target, full, size=len(body), encoding="gzip") == [None]
+    else:
+        assert download(target, full) == ["bytes=0-3"]
+    assert target.read_bytes() == b"0123456"
+
+
+def test_download_encoded_partial_response(tmp_path):
+    partial = response(206, b"0123", **{"Content-Encoding": "gzip", "Content-Range": "bytes 0-3/7"})
+    with pytest.raises(OpenEoRestError):
+        download(tmp_path / "result", partial)

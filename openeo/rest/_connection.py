@@ -286,7 +286,13 @@ class RestApiConnection:
         range_size: int = DEFAULT_DOWNLOAD_RANGE_SIZE,
     ) -> None:
         head = self.head(url, stream=True, check_error=False)
-        if head.ok and head.headers.get("Accept-Ranges") == "bytes" and "Content-Length" in head.headers:
+        # iter_content decodes content, but byte ranges and Content-Length refer to the encoded representation.
+        if (
+            head.ok
+            and head.headers.get("Accept-Ranges") == "bytes"
+            and "Content-Length" in head.headers
+            and head.headers.get("Content-Encoding", "identity").lower() == "identity"
+        ):
             file_size = int(head.headers["Content-Length"])
             self._download_ranged(
                 url=url, target=target, file_size=file_size, chunk_size=chunk_size, range_size=range_size
@@ -318,7 +324,7 @@ class RestApiConnection:
         with target.open("wb") as f:
             for from_byte_index in range(0, file_size, range_size):
                 to_byte_index = min(from_byte_index + range_size - 1, file_size - 1)
-                range_headers = {"Range": f"bytes={from_byte_index}-{to_byte_index}"}
+                range_headers = {"Range": f"bytes={from_byte_index}-{to_byte_index}", "Accept-Encoding": "identity"}
                 with self.get(path=url, headers=range_headers, stream=True) as r:
                     r.raise_for_status()
                     if r.status_code == HTTPStatus.OK:
@@ -327,6 +333,8 @@ class RestApiConnection:
                         f.truncate()
                         expected_size = file_size
                     elif r.status_code == HTTPStatus.PARTIAL_CONTENT:
+                        if r.headers.get("Content-Encoding", "identity").lower() != "identity":
+                            raise OpenEoRestError("Cannot assemble encoded partial responses")
                         expected_range = f"bytes {from_byte_index}-{to_byte_index}/{file_size}"
                         content_range = r.headers.get("Content-Range", "")
                         if content_range.strip().lower() != expected_range:
