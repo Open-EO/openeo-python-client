@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from http import HTTPStatus
 from pathlib import Path
 from typing import Iterable, Optional, Union
 
@@ -320,5 +321,27 @@ class RestApiConnection:
                 range_headers = {"Range": f"bytes={from_byte_index}-{to_byte_index}"}
                 with self.get(path=url, headers=range_headers, stream=True) as r:
                     r.raise_for_status()
+                    if r.status_code == HTTPStatus.OK:
+                        # The server ignored Range. Use this full response instead of appending it.
+                        f.seek(0)
+                        f.truncate()
+                        expected_size = file_size
+                    elif r.status_code == HTTPStatus.PARTIAL_CONTENT:
+                        expected_range = f"bytes {from_byte_index}-{to_byte_index}/{file_size}"
+                        content_range = r.headers.get("Content-Range", "")
+                        if content_range.strip().lower() != expected_range:
+                            raise OpenEoRestError(f"Expected Content-Range {expected_range!r}, got {content_range!r}")
+                        expected_size = to_byte_index - from_byte_index + 1
+                    else:
+                        raise OpenEoRestError(f"Unexpected HTTP status {r.status_code} for ranged download")
+
+                    received = 0
                     for block in r.iter_content(chunk_size=chunk_size):
+                        received += len(block)
+                        if received > expected_size:
+                            raise OpenEoRestError(f"Ranged download exceeded expected size of {expected_size} bytes")
                         f.write(block)
+                    if received < expected_size:
+                        raise OpenEoRestError(f"Expected {expected_size} bytes, received {received}")
+                    if r.status_code == HTTPStatus.OK:
+                        return
