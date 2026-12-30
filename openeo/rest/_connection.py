@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from http import HTTPStatus
 from pathlib import Path
 from typing import Iterable, Optional, Union
 
@@ -285,7 +286,13 @@ class RestApiConnection:
         range_size: int = DEFAULT_DOWNLOAD_RANGE_SIZE,
     ) -> None:
         head = self.head(url, stream=True, check_error=False)
-        if head.ok and head.headers.get("Accept-Ranges") == "bytes" and "Content-Length" in head.headers:
+        # iter_content decodes content, but byte ranges and Content-Length refer to the encoded representation.
+        if (
+            head.ok
+            and head.headers.get("Accept-Ranges") == "bytes"
+            and "Content-Length" in head.headers
+            and head.headers.get("Content-Encoding", "identity").lower() == "identity"
+        ):
             file_size = int(head.headers["Content-Length"])
             self._download_ranged(
                 url=url, target=target, file_size=file_size, chunk_size=chunk_size, range_size=range_size
@@ -317,8 +324,32 @@ class RestApiConnection:
         with target.open("wb") as f:
             for from_byte_index in range(0, file_size, range_size):
                 to_byte_index = min(from_byte_index + range_size - 1, file_size - 1)
-                range_headers = {"Range": f"bytes={from_byte_index}-{to_byte_index}"}
+                range_headers = {"Range": f"bytes={from_byte_index}-{to_byte_index}", "Accept-Encoding": "identity"}
                 with self.get(path=url, headers=range_headers, stream=True) as r:
                     r.raise_for_status()
+                    if r.status_code == HTTPStatus.OK:
+                        # The server ignored Range. Use this full response instead of appending it.
+                        f.seek(0)
+                        f.truncate()
+                        expected_size = file_size
+                    elif r.status_code == HTTPStatus.PARTIAL_CONTENT:
+                        if r.headers.get("Content-Encoding", "identity").lower() != "identity":
+                            raise OpenEoRestError("Cannot assemble encoded partial responses")
+                        expected_range = f"bytes {from_byte_index}-{to_byte_index}/{file_size}"
+                        content_range = r.headers.get("Content-Range", "")
+                        if content_range.strip().lower() != expected_range:
+                            raise OpenEoRestError(f"Expected Content-Range {expected_range!r}, got {content_range!r}")
+                        expected_size = to_byte_index - from_byte_index + 1
+                    else:
+                        raise OpenEoRestError(f"Unexpected HTTP status {r.status_code} for ranged download")
+
+                    received = 0
                     for block in r.iter_content(chunk_size=chunk_size):
+                        received += len(block)
+                        if received > expected_size:
+                            raise OpenEoRestError(f"Ranged download exceeded expected size of {expected_size} bytes")
                         f.write(block)
+                    if received < expected_size:
+                        raise OpenEoRestError(f"Expected {expected_size} bytes, received {received}")
+                    if r.status_code == HTTPStatus.OK:
+                        return
