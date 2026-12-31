@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Avoid non-actionable warnings about missing STAC cube dimensions or band metadata and unordered item assets. ([#1004](https://github.com/Open-EO/openeo-python-client/issues/1004))
+- Fix decoding of base64url-encoded JWT segments containing "-" or "_" in `jwt_decode` ([#1015](https://github.com/Open-EO/openeo-python-client/issues/1015))
 
 
 ## [0.55.1] - 2026-12-03
